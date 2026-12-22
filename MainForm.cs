@@ -1,0 +1,783 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Net.NetworkInformation;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace ModemHotspot
+{
+    class MainForm : Form
+    {
+        readonly HotspotEngine engine = new HotspotEngine();
+        readonly Settings cfg;
+        readonly bool autostart, demo;
+
+        Header header;
+        Panel rows;
+        TextBox txtSsid, txtPass;
+        Label eye;
+        ValueButton btnSource, btnLimit;
+        Label lblDevices, lblFooter;
+        DeviceList list;
+        NotifyIcon tray;
+        ContextMenuStrip trayMenu;
+        ToolStripMenuItem miOpen, miToggle, miSettings, miAbout, miExit;
+        System.Windows.Forms.Timer scanTimer, rateTimer;
+        Icon appIcon;
+        EventWaitHandle showEvent;
+
+        bool exiting, busy, scanBusy, trayHint, showPass, autoDone, lastLocked;
+        string lastError;
+        List<ClientInfo> clients = new List<ClientInfo>();
+        Dictionary<string, DeviceStats> stats = new Dictionary<string, DeviceStats>();
+        readonly HashSet<string> onlineSet = new HashSet<string>();
+        readonly Dictionary<string, string> knownNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        DateTime lastActive = DateTime.Now;
+        long lastBytes;
+
+        const int RowH = 46;
+
+        public MainForm(bool autostart, bool demo)
+        {
+            this.autostart = autostart;
+            this.demo = demo;
+            cfg = Settings.Load();
+            ApplyPalette();
+
+            using (Graphics g = CreateGraphics()) Ui.K = g.DpiX / 96f;
+            Text = AppInfo.Name;
+            FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Segoe UI", 9.75f);
+            ClientSize = new Size(Ui.S(380), Ui.S(650));
+            KeyPreview = true;
+
+            try { appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            if (appIcon != null) Icon = appIcon;
+
+            BuildUi();
+            BuildTray();
+
+            scanTimer = new System.Windows.Forms.Timer(); scanTimer.Interval = 3000;
+            scanTimer.Tick += delegate { ScanTick(); };
+            rateTimer = new System.Windows.Forms.Timer(); rateTimer.Interval = 1000;
+            rateTimer.Tick += delegate { RateTick(); };
+
+            LoadSources();
+            ApplyTheme();
+            RefreshState();
+
+            // a second launch asks this one to show itself
+            try
+            {
+                showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEventName);
+                Thread t = new Thread(delegate()
+                {
+                    while (true)
+                    {
+                        try { showEvent.WaitOne(); BeginInvoke(new Action(ShowMain)); } catch { return; }
+                    }
+                });
+                t.IsBackground = true; t.Start();
+            }
+            catch { }
+            try
+            {
+                EventWaitHandle exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ExitEventName);
+                Thread t = new Thread(delegate()
+                {
+                    try { exitEvent.WaitOne(); BeginInvoke(new Action(delegate { exiting = true; Close(); })); } catch { }
+                });
+                t.IsBackground = true; t.Start();
+            }
+            catch { }
+
+            if (cfg.StartWithWindows) Startup.Set(true);   // keeps the task pointing at this exe
+
+            Shown += delegate
+            {
+                if (demo) Demo(); else AutoStartOnce();
+            };
+        }
+
+        // "Turn on the hotspot when the app opens", once per run.
+        void AutoStartOnce()
+        {
+            if (autoDone) return;
+            autoDone = true;
+            if (cfg.AutoStart) Toggle();
+        }
+
+        void ApplyPalette()
+        {
+            Pal.Set(cfg.Theme == 2 || (cfg.Theme == 0 && Pal.SystemDark()));
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x20000;   // CS_DROPSHADOW
+                cp.Style |= 0x20000;        // WS_MINIMIZEBOX: minimise from the taskbar
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Pal.RoundCorners(Handle);
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            // started with Windows "hidden in the tray": never flash the window
+            if (!IsHandleCreated && autostart && cfg.StartMinimized && !demo)
+            {
+                CreateHandle();
+                value = false;
+                BeginInvoke(new Action(AutoStartOnce));
+            }
+            base.SetVisibleCore(value);
+        }
+
+        // ---------- UI ----------
+        void BuildUi()
+        {
+            int w = ClientSize.Width;
+            header = new Header();
+            header.SetBounds(0, 0, w, Ui.S(150));
+            header.PowerClick += delegate { Toggle(); };
+            header.GearClick += delegate { OpenSettings(); };
+            header.MinClick += delegate { WindowState = FormWindowState.Minimized; };
+            header.CloseClick += delegate { Close(); };
+            Controls.Add(header);
+
+            rows = new BufferedPanel();
+            rows.SetBounds(0, header.Bottom, w, Ui.S(RowH * 4 + 8));
+            rows.Paint += delegate(object s, PaintEventArgs e) { PaintRows(e.Graphics); };
+            Controls.Add(rows);
+
+            int vx = Ui.S(170), vw = w - vx - Ui.S(18);
+            txtSsid = new TextBox();
+            txtSsid.BorderStyle = BorderStyle.None; txtSsid.TextAlign = HorizontalAlignment.Right;
+            txtSsid.Font = new Font("Segoe UI Semibold", 9.75f);
+            txtSsid.MaxLength = 32; txtSsid.Text = cfg.Ssid;
+            txtSsid.SetBounds(vx, RowY(0) + Ui.S(13), vw - Ui.S(22), Ui.S(20));
+            txtSsid.Leave += delegate { SaveFields(); };
+            rows.Controls.Add(txtSsid);
+
+            txtPass = new TextBox();
+            txtPass.BorderStyle = BorderStyle.None; txtPass.TextAlign = HorizontalAlignment.Right;
+            txtPass.Font = txtSsid.Font; txtPass.MaxLength = 63; txtPass.Text = cfg.Pass;
+            txtPass.UseSystemPasswordChar = true;
+            txtPass.SetBounds(vx, RowY(1) + Ui.S(13), vw - Ui.S(22), Ui.S(20));
+            txtPass.Leave += delegate { SaveFields(); };
+            rows.Controls.Add(txtPass);
+
+            eye = new Label();
+            eye.Font = new Font(Glyph.FontName, 10f); eye.Text = Glyph.Eye; eye.Cursor = Cursors.Hand;
+            eye.TextAlign = ContentAlignment.MiddleCenter;
+            eye.SetBounds(w - Ui.S(38), RowY(1) + Ui.S(9), Ui.S(26), Ui.S(26));
+            eye.Click += delegate { showPass = !showPass; txtPass.UseSystemPasswordChar = !showPass; ApplyTheme(); };
+            new ToolTip().SetToolTip(eye, "Show or hide the password");
+            rows.Controls.Add(eye);
+
+            btnSource = new ValueButton();
+            btnSource.SetBounds(vx - Ui.S(20), RowY(2) + Ui.S(8), vw + Ui.S(20), Ui.S(30));
+            btnSource.Click += delegate { SourceMenu(); };
+            rows.Controls.Add(btnSource);
+
+            btnLimit = new ValueButton();
+            btnLimit.SetBounds(vx - Ui.S(20), RowY(3) + Ui.S(8), vw + Ui.S(20), Ui.S(30));
+            btnLimit.Click += delegate { DefaultLimitMenu(); };
+            rows.Controls.Add(btnLimit);
+
+            lblDevices = new Label();
+            lblDevices.SetBounds(Ui.S(18), rows.Bottom + Ui.S(10), w - Ui.S(36), Ui.S(22));
+            lblDevices.Font = new Font("Segoe UI Semibold", 9.5f);
+            Controls.Add(lblDevices);
+
+            lblFooter = new Label();
+            lblFooter.Text = "Developed by " + AppInfo.Developer;
+            lblFooter.TextAlign = ContentAlignment.MiddleCenter;
+            lblFooter.SetBounds(0, ClientSize.Height - Ui.S(28), w, Ui.S(24));
+            lblFooter.Font = new Font("Segoe UI", 8.5f);
+            Controls.Add(lblFooter);
+
+            list = new DeviceList();
+            list.SetBounds(0, lblDevices.Bottom + Ui.S(6), w, lblFooter.Top - lblDevices.Bottom - Ui.S(10));
+            list.ChipClick += delegate(DevView d, Point p) { DeviceLimitMenu(d).Show(p); };
+            list.BlockClick += delegate(DevView d) { ToggleBlock(d); };
+            list.MenuClick += delegate(DevView d, Point p) { DeviceMenu(d).Show(p); };
+            Controls.Add(list);
+        }
+
+        int RowY(int i) { return Ui.S(4 + i * RowH); }
+
+        void PaintRows(Graphics g)
+        {
+            g.Clear(Pal.Card);
+            string[] labels = { "WiFi name", "Password", "Internet from", "Speed limit (each device)" };
+            using (Font f = new Font("Segoe UI", 9.75f))
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    Rectangle r = new Rectangle(Ui.S(18), RowY(i), Ui.S(170), Ui.S(RowH));
+                    TextRenderer.DrawText(g, labels[i], f, r, Pal.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    if (i > 0) using (Pen p = new Pen(Pal.Border)) g.DrawLine(p, Ui.S(18), RowY(i), rows.Width - Ui.S(18), RowY(i));
+                }
+            bool locked = engine.Running || busy;
+            Ui.GlyphText(g, Glyph.Edit, 9f, locked ? Pal.Border : Pal.Sub,
+                new Rectangle(rows.Width - Ui.S(38), RowY(0) + Ui.S(9), Ui.S(26), Ui.S(26)));
+        }
+
+        void BuildTray()
+        {
+            trayMenu = new ContextMenuStrip();
+            miOpen = new ToolStripMenuItem("Open");
+            miOpen.Font = new Font(miOpen.Font, FontStyle.Bold);
+            miOpen.Click += delegate { ShowMain(); };
+            miToggle = new ToolStripMenuItem("Turn on hotspot");
+            miToggle.Click += delegate { Toggle(); };
+            miSettings = new ToolStripMenuItem("Settings");
+            miSettings.Click += delegate { ShowMain(); OpenSettings(); };
+            miAbout = new ToolStripMenuItem("About");
+            miAbout.Click += delegate { ShowMain(); using (AboutForm f = new AboutForm(appIcon)) f.ShowDialog(this); };
+            miExit = new ToolStripMenuItem("Exit");
+            miExit.Click += delegate { exiting = true; Close(); };
+            trayMenu.Items.AddRange(new ToolStripItem[] { miOpen, miToggle, new ToolStripSeparator(), miSettings, miAbout, miExit });
+
+            tray = new NotifyIcon();
+            tray.Icon = appIcon != null ? appIcon : SystemIcons.Application;
+            tray.Text = AppInfo.Name;
+            tray.ContextMenuStrip = trayMenu;
+            tray.Visible = true;
+            tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowMain(); };
+        }
+
+        void ShowMain()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        void ApplyTheme()
+        {
+            BackColor = Pal.Bg;
+            rows.BackColor = Pal.Card;
+            foreach (TextBox t in new TextBox[] { txtSsid, txtPass })
+            {
+                t.BackColor = Pal.Card;
+                t.ForeColor = t.Enabled ? Pal.Text : Pal.Sub;
+            }
+            eye.BackColor = Pal.Card;
+            eye.ForeColor = showPass ? Pal.Accent : Pal.Sub;
+            lblDevices.BackColor = Pal.Bg; lblDevices.ForeColor = Pal.Sub;
+            lblFooter.BackColor = Pal.Bg; lblFooter.ForeColor = Pal.Sub;
+            Ui.ThemeMenu(trayMenu);
+            header.Invalidate(); rows.Invalidate(); btnSource.Invalidate(); btnLimit.Invalidate(); list.Invalidate();
+        }
+
+        // ---------- state ----------
+        void RefreshState()
+        {
+            bool run = engine.Running || demo;
+            header.On = run;
+            txtSsid.Enabled = txtPass.Enabled = btnSource.Enabled = !run && !busy;
+            btnSource.Text = cfg.Modem.Length > 0 ? cfg.Modem : "Choose...";
+            btnLimit.Text = cfg.DownKbps > 0 || cfg.UpKbps > 0
+                ? (cfg.DownKbps > 0 ? "\u2193 " + Ui.Limit(cfg.DownKbps) : "") + (cfg.UpKbps > 0 ? "  \u2191 " + Ui.Limit(cfg.UpKbps) : "")
+                : "No limit";
+            miToggle.Text = run ? "Turn off hotspot" : "Turn on hotspot";
+
+            if (busy) { }
+            else if (run)
+            {
+                int n = onlineSet.Count;
+                double down = 0, up = 0;
+                foreach (DeviceStats s in stats.Values) { down += s.RateDown; up += s.RateUp; }
+                header.Status = "Hotspot is on";
+                header.Sub = n + (n == 1 ? " device" : " devices") + "  \u00B7  \u2193 " + Ui.Speed(down) + "  \u2191 " + Ui.Speed(up) +
+                    (engine.ShaperError != null && !demo ? "\nSpeed limit off: " + engine.ShaperError : "");
+            }
+            else
+            {
+                header.Status = "Hotspot is off";
+                header.Sub = lastError != null ? lastError : "Tap the button to share your internet";
+            }
+
+            string t = run ? AppInfo.Name + " - on (" + onlineSet.Count + " devices)" : AppInfo.Name + " - off";
+            tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+            bool locked = run || busy;
+            if (locked != lastLocked)
+            {
+                lastLocked = locked;
+                foreach (TextBox tb in new TextBox[] { txtSsid, txtPass }) tb.ForeColor = tb.Enabled ? Pal.Text : Pal.Sub;
+                rows.Invalidate();
+            }
+            header.Invalidate();
+            FillList();
+        }
+
+        // ---------- internet source ----------
+        void LoadSources()
+        {
+            if (cfg.Modem.Length > 0) return;
+            foreach (string n in SourceNames())
+                if (n.IndexOf("cellular", StringComparison.OrdinalIgnoreCase) >= 0) { cfg.Modem = n; return; }
+        }
+
+        static List<string> SourceNames()
+        {
+            List<string> res = new List<string>();
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (HotspotEngine.IsHotspotAdapterDesc(ni.Description)) continue;
+                    if (ni.Description.IndexOf("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    res.Add(ni.Name + (ni.OperationalStatus == OperationalStatus.Up ? "" : "\t(not connected)"));
+                }
+            }
+            catch { }
+            return res;
+        }
+
+        void SourceMenu()
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            foreach (string entry in SourceNames())
+            {
+                string[] p = entry.Split('\t');
+                string name = p[0];
+                ToolStripMenuItem it = new ToolStripMenuItem(name + (p.Length > 1 ? "   " + p[1] : ""));
+                it.Checked = name == cfg.Modem;
+                it.Click += delegate { cfg.Modem = name; cfg.Save(); RefreshState(); };
+                m.Items.Add(it);
+            }
+            if (m.Items.Count == 0) m.Items.Add(new ToolStripMenuItem("No network adapters found") { Enabled = false });
+            Ui.ThemeMenu(m);
+            m.Show(btnSource, new Point(btnSource.Width - m.PreferredSize.Width, btnSource.Height));
+        }
+
+        // ---------- speed limits ----------
+        ContextMenuStrip LimitMenu(int current, bool withDefault, Action<int> pick)
+        {
+            // values: -1 = default, 0 = none, else kbps; -2 = custom
+            ContextMenuStrip m = new ContextMenuStrip();
+            List<int> vals = new List<int>();
+            if (withDefault) vals.Add(-1);
+            vals.Add(0);
+            vals.AddRange(Ui.LimitPresets);
+            if (current > 0 && !vals.Contains(current)) vals.Add(current);
+            vals.Sort();
+            foreach (int v in vals)
+            {
+                int vv = v;
+                string text = v == -1 ? "Default (" + Ui.Limit(cfg.DownKbps) + ")" : Ui.Limit(v);
+                ToolStripMenuItem it = new ToolStripMenuItem(text);
+                it.Checked = v == current;
+                it.Click += delegate { pick(vv); };
+                m.Items.Add(it);
+            }
+            m.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem custom = new ToolStripMenuItem("Custom...");
+            custom.Click += delegate
+            {
+                string s = PromptForm.Ask(this, "Speed limit", "Download limit in Mbps (for example 1.5):",
+                    current > 0 ? (current / 1000.0).ToString("0.###") : "");
+                double mb;
+                if (s != null && double.TryParse(s.Replace(',', '.'), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out mb) && mb >= 0 && mb <= 1000)
+                    pick((int)Math.Round(mb * 1000));
+            };
+            m.Items.Add(custom);
+            Ui.ThemeMenu(m);
+            return m;
+        }
+
+        void DefaultLimitMenu()
+        {
+            ContextMenuStrip m = LimitMenu(cfg.DownKbps, false, delegate(int v)
+            {
+                cfg.DownKbps = v; cfg.Save(); PushRules(); RefreshState();
+            });
+            m.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem more = new ToolStripMenuItem("Upload limit and more...");
+            more.Click += delegate { OpenSettings(); };
+            m.Items.Add(more);
+            Ui.ThemeMenu(m);
+            m.Show(btnLimit, new Point(btnLimit.Width - m.PreferredSize.Width, btnLimit.Height));
+        }
+
+        ContextMenuStrip DeviceLimitMenu(DevView d)
+        {
+            DeviceRule r = cfg.Rule(d.Mac);
+            return LimitMenu(r.DownKbps, true, delegate(int v)
+            {
+                r.DownKbps = v;
+                if (v == -1) r.UpKbps = -1;
+                cfg.Save(); PushRules(); FillList();
+            });
+        }
+
+        ContextMenuStrip DeviceMenu(DevView d)
+        {
+            DeviceRule r = cfg.Rule(d.Mac);
+            ContextMenuStrip m = new ContextMenuStrip();
+            ToolStripMenuItem title = new ToolStripMenuItem(d.Name + "  " + d.Ip); title.Enabled = false;
+            m.Items.Add(title);
+            m.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem limit = new ToolStripMenuItem("Download limit");
+            ContextMenuStrip lm = DeviceLimitMenu(d);
+            while (lm.Items.Count > 0) limit.DropDownItems.Add(lm.Items[0]);
+            m.Items.Add(limit);
+            ToolStripMenuItem upl = new ToolStripMenuItem("Upload limit");
+            ContextMenuStrip um = LimitMenu(r.UpKbps, true, delegate(int v) { r.UpKbps = v; cfg.Save(); PushRules(); FillList(); });
+            while (um.Items.Count > 0) upl.DropDownItems.Add(um.Items[0]);
+            m.Items.Add(upl);
+            ToolStripMenuItem block = new ToolStripMenuItem(r.Blocked ? "Unblock" : "Block internet");
+            block.Click += delegate { ToggleBlock(d); };
+            m.Items.Add(block);
+            ToolStripMenuItem rename = new ToolStripMenuItem("Rename...");
+            rename.Click += delegate
+            {
+                string s = PromptForm.Ask(this, "Rename device", "Name for " + d.Ip + " (empty = automatic):", r.Name);
+                if (s != null) { r.Name = s; cfg.Save(); FillList(); }
+            };
+            m.Items.Add(rename);
+            m.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem cip = new ToolStripMenuItem("Copy IP address");
+            cip.Click += delegate { try { Clipboard.SetText(d.Ip); } catch { } };
+            ToolStripMenuItem cmac = new ToolStripMenuItem("Copy MAC address");
+            cmac.Click += delegate { try { Clipboard.SetText(d.Mac ?? ""); } catch { } };
+            m.Items.Add(cip); m.Items.Add(cmac);
+            Ui.ThemeMenu(m);
+            return m;
+        }
+
+        void ToggleBlock(DevView d)
+        {
+            DeviceRule r = cfg.Rule(d.Mac);
+            if (!r.Blocked && MessageBox.Show(this, "Block internet for " + d.Name + "?\nIt stays connected but cannot use the internet until you unblock it.",
+                    AppInfo.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            r.Blocked = !r.Blocked;
+            cfg.Save(); PushRules(); FillList();
+        }
+
+        static long Bps(int kbps) { return kbps < 0 ? -1 : kbps * 1000L; }
+
+        // Sends the saved limits to the limiter, for every device it knows by IP.
+        void PushRules()
+        {
+            if (!engine.Shaper.Running) return;
+            engine.Shaper.SetDefaults(cfg.DownKbps * 1000L, cfg.UpKbps * 1000L);
+            foreach (ClientInfo c in clients)
+            {
+                DeviceRule r = cfg.Rule(c.Mac);
+                engine.Shaper.SetDevice(c.Ip, Bps(r.DownKbps), Bps(r.UpKbps), r.Blocked);
+            }
+        }
+
+        // ---------- device list ----------
+        void FillList()
+        {
+            List<DevView> items = new List<DevView>();
+            foreach (ClientInfo c in clients)
+            {
+                DeviceRule r = cfg.Rule(c.Mac);
+                DevView d = new DevView();
+                d.Ip = c.Ip; d.Mac = c.Mac; d.Online = c.Online; d.Blocked = r.Blocked;
+                d.Name = r.Name.Length > 0 ? r.Name : c.Name;
+                DeviceStats s;
+                stats.TryGetValue(c.Ip, out s);
+                StringBuilder line = new StringBuilder(c.Ip);
+                if (!c.Online) line.Append("  \u00B7  idle");
+                if (s != null)
+                {
+                    if (s.RateDown >= 1000 || s.RateUp >= 1000) line.Append("  \u00B7  \u2193 ").Append(Ui.Speed(s.RateDown)).Append("  \u2191 ").Append(Ui.Speed(s.RateUp));
+                    line.Append("  \u00B7  ").Append(Ui.Bytes(s.BytesDown + s.BytesUp));
+                }
+                d.Line = line.ToString();
+                int down = r.DownKbps >= 0 ? r.DownKbps : cfg.DownKbps;
+                if (r.Blocked) { d.Chip = "Blocked"; d.ChipActive = false; }
+                else { d.Chip = Ui.Limit(down); d.ChipActive = down > 0; }
+                items.Add(d);
+            }
+            bool run = engine.Running || demo;
+            list.Empty = run
+                ? "No devices yet.\nConnect to \u201C" + cfg.Ssid + "\u201D with the password above."
+                : "Turn on the hotspot to share your internet.";
+            list.SetItems(items);
+            int n = items.Count;
+            lblDevices.Text = "Connected devices" + (n > 0 ? "  (" + onlineSet.Count + ")" : "");
+        }
+
+        void ScanTick()
+        {
+            if (!engine.Running || scanBusy) return;
+            scanBusy = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<ClientInfo> res = null;
+                try { res = engine.ScanClients(); } catch { }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        scanBusy = false;
+                        if (res != null && engine.Running) ShowClients(res);
+                    }));
+                }
+                catch { scanBusy = false; }
+            });
+        }
+
+        void ShowClients(List<ClientInfo> res)
+        {
+            List<ClientInfo> fresh = new List<ClientInfo>();
+            HashSet<string> now = new HashSet<string>();
+            foreach (ClientInfo c in res)
+            {
+                if (c.Mac != null && c.Name != null && c.Name != "Resolving..." && c.Name != "Unknown device") knownNames[c.Mac] = c.Name;
+                if (c.Online) { now.Add(c.Ip); if (!onlineSet.Contains(c.Ip)) fresh.Add(c); }
+            }
+            onlineSet.Clear();
+            foreach (string ip in now) onlineSet.Add(ip);
+            clients = res;
+            PushRules();
+
+            if (fresh.Count > 0 && cfg.Notify && (!Visible || WindowState == FormWindowState.Minimized))
+            {
+                string name = cfg.Rule(fresh[0].Mac).Name.Length > 0 ? cfg.Rule(fresh[0].Mac).Name : fresh[0].Name;
+                tray.ShowBalloonTip(2500, AppInfo.Name, name + " connected" + (fresh.Count > 1 ? " and " + (fresh.Count - 1) + " more" : ""), ToolTipIcon.Info);
+            }
+            if (onlineSet.Count > 0) lastActive = DateTime.Now;
+            RefreshState();
+        }
+
+        void RateTick()
+        {
+            if (!engine.Running) return;
+            stats = engine.Shaper.Running ? engine.Shaper.Snapshot() : new Dictionary<string, DeviceStats>();
+            long total = 0;
+            foreach (DeviceStats s in stats.Values) total += s.BytesDown + s.BytesUp;
+            if (total != lastBytes) { lastBytes = total; lastActive = DateTime.Now; }
+
+            if (cfg.AutoOffMin > 0 && (DateTime.Now - lastActive).TotalMinutes >= cfg.AutoOffMin)
+            {
+                Toggle();
+                tray.ShowBalloonTip(3000, AppInfo.Name, "Hotspot turned off: no device for " + cfg.AutoOffMin + " minutes.", ToolTipIcon.Info);
+                return;
+            }
+            RefreshState();
+        }
+
+        // ---------- start / stop ----------
+        void SaveFields()
+        {
+            if (txtSsid.Text.Trim().Length > 0) cfg.Ssid = txtSsid.Text.Trim();
+            cfg.Pass = txtPass.Text;
+            cfg.Save();
+        }
+
+        void Toggle()
+        {
+            if (busy || demo) return;
+            busy = true;
+            header.SetBusy(true);
+            miToggle.Enabled = false;
+            RefreshState();
+            try
+            {
+                if (engine.Running) DoStop(); else DoStart();
+            }
+            finally
+            {
+                busy = false;
+                header.SetBusy(false);
+                miToggle.Enabled = true;
+                RefreshState();
+            }
+        }
+
+        void DoStart()
+        {
+            SaveFields();
+            lastError = null;
+            if (cfg.Ssid.Length == 0) { Fail("Enter a WiFi name."); return; }
+            if (cfg.Pass.Length < 8) { Fail("The password needs at least 8 characters."); return; }
+            if (cfg.Modem.Length == 0) { Fail("Choose where the internet comes from."); return; }
+
+            header.Status = "Turning on...";
+            header.Sub = "Starting the hotspot on '" + cfg.Modem + "'";
+            header.Invalidate();
+            Application.DoEvents();
+
+            string err = engine.Start(cfg.Ssid, cfg.Pass, cfg.Modem, delegate { Application.DoEvents(); });
+            if (err != null) { Fail("Could not turn on: " + err); return; }
+
+            engine.StartShaper();
+            clients = new List<ClientInfo>();
+            stats = new Dictionary<string, DeviceStats>();
+            onlineSet.Clear();
+            lastActive = DateTime.Now; lastBytes = 0;
+            PushRules();
+            scanTimer.Start(); rateTimer.Start();
+            ScanTick();
+            if (!Visible) tray.ShowBalloonTip(2500, AppInfo.Name, "Hotspot '" + cfg.Ssid + "' is on.", ToolTipIcon.Info);
+        }
+
+        void Fail(string msg)
+        {
+            lastError = msg;
+            if (!Visible) tray.ShowBalloonTip(4000, AppInfo.Name, msg, ToolTipIcon.Warning);
+        }
+
+        void DoStop()
+        {
+            scanTimer.Stop(); rateTimer.Stop();
+            engine.Stop();
+            clients = new List<ClientInfo>();
+            stats = new Dictionary<string, DeviceStats>();
+            onlineSet.Clear();
+        }
+
+        // ---------- settings ----------
+        void OpenSettings()
+        {
+            string limiter = engine.Running
+                ? (engine.ShaperError == null ? "Speed limiter is active." : "Speed limiter is off: " + engine.ShaperError)
+                : (File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "WinDivert.dll"))
+                    ? "Limits apply while the hotspot is on." : "WinDivert.dll is missing next to the program: limits will not work.");
+            using (SettingsForm f = new SettingsForm(cfg, limiter, knownNames, appIcon))
+            {
+                if (f.ShowDialog(this) == DialogResult.OK)
+                {
+                    Startup.Set(cfg.StartWithWindows);
+                    if (f.ThemeChanged) ApplyPalette();
+                }
+                cfg.Save();
+                PushRules();
+                RefreshState();
+            }
+        }
+
+        // ---------- demo (README picture) ----------
+        void Demo()
+        {
+            cfg.Ssid = "MyHotspot"; txtSsid.Text = cfg.Ssid; cfg.Modem = "Cellular"; cfg.DownKbps = 2000;
+            string[][] demoDevs = {
+                new string[] { "192.168.137.24", "aa:bb:cc:00:00:01", "Galaxy-A52" },
+                new string[] { "192.168.137.51", "aa:bb:cc:00:00:02", "Rahim-PC" },
+                new string[] { "192.168.137.88", "aa:bb:cc:00:00:03", "iPhone" },
+            };
+            double[] rates = { 1950000, 1820000, 410000 };
+            long[] bytes = { 182000000, 96500000, 12400000 };
+            clients = new List<ClientInfo>();
+            stats = new Dictionary<string, DeviceStats>();
+            for (int i = 0; i < demoDevs.Length; i++)
+            {
+                ClientInfo c = new ClientInfo(); c.Ip = demoDevs[i][0]; c.Mac = demoDevs[i][1]; c.Name = demoDevs[i][2]; c.Online = true;
+                clients.Add(c); onlineSet.Add(c.Ip);
+                DeviceStats s = new DeviceStats(); s.RateDown = rates[i]; s.RateUp = rates[i] / 8; s.BytesDown = bytes[i]; s.BytesUp = bytes[i] / 10;
+                stats[c.Ip] = s;
+            }
+            Settings demoCfg = cfg;
+            demoCfg.Devices.Clear();
+            demoCfg.Rule("aa:bb:cc:00:00:02").DownKbps = 0;
+            RefreshState();
+        }
+
+        // ---------- closing ----------
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!exiting && cfg.CloseToTray && e.CloseReason == CloseReason.UserClosing && !demo)
+            {
+                e.Cancel = true;
+                Hide();
+                if (!trayHint)
+                {
+                    trayHint = true;
+                    tray.ShowBalloonTip(2500, AppInfo.Name, "Still running in the system tray. Right-click the icon to exit.", ToolTipIcon.Info);
+                }
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (!demo) { try { SaveFields(); } catch { } }
+            try { scanTimer.Stop(); rateTimer.Stop(); } catch { }
+            try { if (engine.Running) engine.Stop(); } catch { }
+            try { tray.Visible = false; tray.Dispose(); } catch { }
+            base.OnFormClosed(e);
+        }
+    }
+
+    class BufferedPanel : Panel
+    {
+        public BufferedPanel() { DoubleBuffered = true; ResizeRedraw = true; }
+    }
+
+    // Start with Windows through a scheduled task: runs elevated at sign-in without a UAC prompt,
+    // also on battery and without the 72-hour limit of a plain "schtasks /Create".
+    static class Startup
+    {
+        const string TaskName = "ModemHotspot";
+
+        static int Run(string args, out string output)
+        {
+            output = "";
+            try
+            {
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo("schtasks.exe", args);
+                psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
+                {
+                    output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                    p.WaitForExit(15000);
+                    return p.ExitCode;
+                }
+            }
+            catch (Exception ex) { output = ex.Message; return -1; }
+        }
+
+        public static void Set(bool on)
+        {
+            string o;
+            if (!on) { Run("/Delete /TN " + TaskName + " /F", out o); return; }
+            string user = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+            string esc = System.Security.SecurityElement.Escape(user);
+            string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+                + "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+                + "  <RegistrationInfo><Description>Starts Modem Hotspot at sign-in</Description></RegistrationInfo>\r\n"
+                + "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + esc + "</UserId></LogonTrigger></Triggers>\r\n"
+                + "  <Principals><Principal id=\"Author\"><UserId>" + esc + "</UserId>"
+                + "<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
+                + "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+                + "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+                + "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>\r\n"
+                + "  <Actions Context=\"Author\"><Exec><Command>" + System.Security.SecurityElement.Escape(Application.ExecutablePath)
+                + "</Command><Arguments>--autostart</Arguments></Exec></Actions>\r\n"
+                + "</Task>\r\n";
+            string file = Path.Combine(Path.GetTempPath(), "ModemHotspot-task.xml");
+            try
+            {
+                File.WriteAllText(file, xml, Encoding.Unicode);
+                Run("/Create /TN " + TaskName + " /XML \"" + file + "\" /F", out o);
+            }
+            catch { }
+            finally { try { File.Delete(file); } catch { } }
+        }
+    }
+}

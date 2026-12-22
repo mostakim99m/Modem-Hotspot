@@ -1,0 +1,466 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace ModemHotspot
+{
+    static class AppInfo
+    {
+        public const string Name = "Modem Hotspot";
+        public static readonly string Version = typeof(AppInfo).Assembly.GetName().Version.ToString(3);
+        public const string Developer = "Mostakim Alam";
+    }
+
+    // Per-device rule, kept by MAC address (a device's IP can change).
+    class DeviceRule
+    {
+        public string Name = "";      // custom name, "" = the detected one
+        public int DownKbps = -1;     // -1 = default limit, 0 = no limit
+        public int UpKbps = -1;
+        public bool Blocked;
+    }
+
+    class Settings
+    {
+        public string Ssid = "MyHotspot";
+        public string Pass = "12345678";
+        public string Modem = "";
+        public bool AutoStart = false;        // start the hotspot when the app opens
+        public bool StartWithWindows = false;
+        public bool StartMinimized = false;   // open in the tray when started with Windows
+        public bool CloseToTray = true;
+        public bool Notify = true;            // tray message when a device connects
+        public int Theme = 0;                 // 0 = follow Windows, 1 = light, 2 = dark
+        public int DownKbps = 0;              // default limit per device, 0 = none
+        public int UpKbps = 0;
+        public int AutoOffMin = 0;            // turn off after this many idle minutes, 0 = never
+        public Dictionary<string, DeviceRule> Devices = new Dictionary<string, DeviceRule>(StringComparer.OrdinalIgnoreCase);
+
+        static string FilePath
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ModemHotspot.ini"); }
+        }
+
+        static int Int(string v, int def)
+        {
+            int i;
+            return int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out i) ? i : def;
+        }
+
+        public static Settings Load()
+        {
+            Settings s = new Settings();
+            try
+            {
+                if (!File.Exists(FilePath)) return s;
+                bool themeSet = false;
+                foreach (string line in File.ReadAllLines(FilePath))
+                {
+                    int i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    string k = line.Substring(0, i).Trim();
+                    string v = line.Substring(i + 1);
+                    switch (k)
+                    {
+                        case "Ssid": if (v.Length > 0) s.Ssid = v; break;
+                        case "Pass": if (v.Length > 0) s.Pass = v; break;
+                        case "Modem": s.Modem = v; break;
+                        case "AutoStart": s.AutoStart = v == "1"; break;
+                        case "StartWithWindows": s.StartWithWindows = v == "1"; break;
+                        case "StartMinimized": s.StartMinimized = v == "1"; break;
+                        case "CloseToTray": s.CloseToTray = v == "1"; break;
+                        case "Notify": s.Notify = v == "1"; break;
+                        case "Theme": s.Theme = Math.Max(0, Math.Min(2, Int(v, 0))); themeSet = true; break;
+                        case "Dark": if (!themeSet) s.Theme = v == "1" ? 2 : 1; break;   // 1.x setting
+                        case "DownKbps": s.DownKbps = Math.Max(0, Int(v, 0)); break;
+                        case "UpKbps": s.UpKbps = Math.Max(0, Int(v, 0)); break;
+                        case "AutoOffMin": s.AutoOffMin = Math.Max(0, Int(v, 0)); break;
+                        case "Device":
+                            {
+                                // mac|down|up|blocked|name
+                                string[] p = v.Split(new char[] { '|' }, 5);
+                                if (p.Length < 4 || p[0].Length == 0) break;
+                                DeviceRule r = new DeviceRule();
+                                r.DownKbps = Int(p[1], -1); r.UpKbps = Int(p[2], -1); r.Blocked = p[3] == "1";
+                                r.Name = p.Length > 4 ? p[4] : "";
+                                s.Devices[p[0]] = r;
+                                break;
+                            }
+                    }
+                }
+            }
+            catch { }
+            return s;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                List<string> l = new List<string>();
+                l.Add("Ssid=" + Ssid);
+                l.Add("Pass=" + Pass);
+                l.Add("Modem=" + Modem);
+                l.Add("AutoStart=" + (AutoStart ? "1" : "0"));
+                l.Add("StartWithWindows=" + (StartWithWindows ? "1" : "0"));
+                l.Add("StartMinimized=" + (StartMinimized ? "1" : "0"));
+                l.Add("CloseToTray=" + (CloseToTray ? "1" : "0"));
+                l.Add("Notify=" + (Notify ? "1" : "0"));
+                l.Add("Theme=" + Theme);
+                l.Add("DownKbps=" + DownKbps);
+                l.Add("UpKbps=" + UpKbps);
+                l.Add("AutoOffMin=" + AutoOffMin);
+                foreach (KeyValuePair<string, DeviceRule> kv in Devices)
+                {
+                    DeviceRule r = kv.Value;
+                    if (r.DownKbps < 0 && r.UpKbps < 0 && !r.Blocked && r.Name.Length == 0) continue;
+                    l.Add("Device=" + kv.Key + "|" + r.DownKbps + "|" + r.UpKbps + "|" + (r.Blocked ? "1" : "0") + "|" + r.Name.Replace("\r", "").Replace("\n", ""));
+                }
+                File.WriteAllLines(FilePath, l.ToArray());
+            }
+            catch { }
+        }
+
+        public DeviceRule Rule(string mac)
+        {
+            DeviceRule r;
+            if (mac == null) return new DeviceRule();
+            if (!Devices.TryGetValue(mac, out r)) { r = new DeviceRule(); Devices[mac] = r; }
+            return r;
+        }
+    }
+
+    class ClientInfo
+    {
+        public string Ip;
+        public string Mac;
+        public string Name;
+        public bool Online;
+    }
+
+    class HotspotEngine
+    {
+        public bool Running;
+        Process svc;
+        readonly object lk = new object();
+        string svcMsg;
+        readonly Dictionary<string, string> nameCache = new Dictionary<string, string>();
+
+        // Starts a Wi-Fi Direct legacy access point (same technique MyPublicWiFi uses),
+        // shares the chosen modem connection to it (ICS) and stays alive while the hotspot runs.
+        const string ServiceScript = @"
+param([string]$Ssid,[string]$Pass,[string]$Pub)
+$ErrorActionPreference='Stop'
+$p=$null
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null=[Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]
+  $null=[Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]
+  $p = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
+  $p.Advertisement.IsAutonomousGroupOwnerEnabled = $true
+  $p.Advertisement.LegacySettings.IsEnabled = $true
+  $p.Advertisement.LegacySettings.Ssid = $Ssid
+  $c = New-Object Windows.Security.Credentials.PasswordCredential
+  $c.Password = $Pass
+  $p.Advertisement.LegacySettings.Passphrase = $c
+  $p.Start()
+  $ok=$false
+  for($i=0;$i -lt 40;$i++){
+    Start-Sleep -Milliseconds 250
+    if([int]$p.Status -eq 1){ $ok=$true; break }
+    if([int]$p.Status -eq 3){ break }
+  }
+  if(-not $ok){ throw ('Wi-Fi Direct hotspot could not start (status ' + $p.Status + '). Make sure WiFi is turned ON.') }
+
+  $priv=$null
+  for($i=0;$i -lt 20 -and -not $priv;$i++){
+    $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual*' } | Sort-Object @{Expression={$_.Status -eq 'Up'};Descending=$true} | Select-Object -First 1
+    if($a){ $priv=$a.Name } else { Start-Sleep -Milliseconds 500 }
+  }
+  if(-not $priv){ throw 'Wi-Fi Direct virtual adapter not found.' }
+
+  regsvr32 /s hnetcfg.dll
+  $m = New-Object -ComObject HNetCfg.HNetShare
+  function All { foreach($c2 in $m.EnumEveryConnection){ [pscustomobject]@{N=$m.NetConnectionProps.Invoke($c2).Name;C=$c2} } }
+  foreach($x in @(All)){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($x.C); if($g.SharingEnabled){$g.DisableSharing()} }
+  $pc = @(All) | Where-Object { $_.N -eq $Pub } | Select-Object -First 1
+  $qc = @(All) | Where-Object { $_.N -eq $priv } | Select-Object -First 1
+  if(-not $pc){ throw ('Modem connection not found: ' + $Pub) }
+  if(-not $qc){ throw ('Hotspot adapter not found in sharing list: ' + $priv + '. Available: ' + ((@(All) | ForEach-Object { $_.N }) -join ', ')) }
+  $m.INetSharingConfigurationForINetConnection.Invoke($pc.C).EnableSharing(0)
+  $m.INetSharingConfigurationForINetConnection.Invoke($qc.C).EnableSharing(1)
+  Write-Output 'READY'
+  while($true){ Start-Sleep -Seconds 1 }
+} catch {
+  Write-Output ('ERR ' + $_.Exception.Message)
+  exit 1
+} finally {
+  if($p -ne $null){ try { $p.Stop() } catch {} }
+}
+";
+
+        const string ResetScript = @"
+$ErrorActionPreference='SilentlyContinue'
+regsvr32 /s hnetcfg.dll
+$m = New-Object -ComObject HNetCfg.HNetShare
+foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($c); if($g.SharingEnabled){$g.DisableSharing()} }
+";
+
+        // ---------- powershell helpers ----------
+        static ProcessStartInfo PsInfo(string file, string args)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -File \"" + file + "\" " + args);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            return psi;
+        }
+
+        static string RunPs(string fileName, string content, string args)
+        {
+            try
+            {
+                string path = Path.Combine(Path.GetTempPath(), fileName);
+                File.WriteAllText(path, content, new UTF8Encoding(true));
+                Process p = Process.Start(PsInfo(path, args));
+                string o = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(20000);
+                return o;
+            }
+            catch (Exception ex) { return "ERR " + ex.Message; }
+        }
+
+        // ---------- adapters ----------
+        public static bool IsHotspotAdapterDesc(string d)
+        {
+            return d.IndexOf("Wi-Fi Direct Virtual", StringComparison.OrdinalIgnoreCase) >= 0
+                || d.IndexOf("Hosted Network Virtual", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        static IPAddress GetIPv4(NetworkInterface ni)
+        {
+            try
+            {
+                foreach (UnicastIPAddressInformation u in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (u.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                    byte[] b = u.Address.GetAddressBytes();
+                    if (b[0] == 169 && b[1] == 254) continue;
+                    return u.Address;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static NetworkInterface FindHotspotAdapter()
+        {
+            NetworkInterface fallback = null;
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (!IsHotspotAdapterDesc(ni.Description)) continue;
+                if (GetIPv4(ni) != null) return ni;
+                if (fallback == null || ni.OperationalStatus == OperationalStatus.Up) fallback = ni;
+            }
+            return fallback;
+        }
+
+        public static string Subnet24()
+        {
+            NetworkInterface ni = FindHotspotAdapter();
+            IPAddress ip = ni == null ? null : GetIPv4(ni);
+            if (ip == null) return "192.168.137.0/24";
+            byte[] b = ip.GetAddressBytes();
+            return b[0] + "." + b[1] + "." + b[2] + ".0/24";
+        }
+
+        // ---------- start / stop ----------
+        // Returns null on success, otherwise an error message.
+        public string Start(string ssid, string pass, string modem, Action pump)
+        {
+            lock (lk) { svcMsg = null; }
+            string path = Path.Combine(Path.GetTempPath(), "mh_svc.ps1");
+            try { File.WriteAllText(path, ServiceScript, new UTF8Encoding(true)); }
+            catch (Exception ex) { return ex.Message; }
+
+            svc = new Process();
+            svc.StartInfo = PsInfo(path, "-Ssid \"" + ssid.Replace("\"", "") + "\" -Pass \"" + pass.Replace("\"", "") + "\" -Pub \"" + modem + "\"");
+            svc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+            {
+                if (e.Data == null) return;
+                lock (lk) { if (e.Data.StartsWith("READY") || e.Data.StartsWith("ERR")) svcMsg = e.Data; }
+            };
+            try { svc.Start(); svc.BeginOutputReadLine(); }
+            catch (Exception ex) { svc = null; return ex.Message; }
+
+            DateTime end = DateTime.Now.AddSeconds(40);
+            while (DateTime.Now < end)
+            {
+                lock (lk) { if (svcMsg != null) break; }
+                if (svc.HasExited) break;
+                if (pump != null) pump();
+                Thread.Sleep(100);
+            }
+
+            string msg;
+            lock (lk) { msg = svcMsg; }
+            if (msg == null || !msg.StartsWith("READY"))
+            {
+                KillSvc();
+                ResetSharing();
+                return msg != null ? msg.Replace("ERR ", "") : "No response from the hotspot service.";
+            }
+            Running = true;
+            return null;
+        }
+
+        void KillSvc()
+        {
+            try { if (svc != null && !svc.HasExited) svc.Kill(); } catch { }
+            svc = null;
+        }
+
+        void ResetSharing()
+        {
+            RunPs("mh_reset.ps1", ResetScript, "");
+        }
+
+        public void Stop()
+        {
+            Shaper.Stop();
+            KillSvc();
+            ResetSharing();
+            Running = false;
+        }
+
+        // ---------- speed limit ----------
+        public readonly Shaper Shaper = new Shaper();
+        public string ShaperError;   // why limits/blocking are not active, null when they are
+
+        // Starts the speed limiter on the hotspot subnet. Returns null on success.
+        public string StartShaper()
+        {
+            NetworkInterface ni = FindHotspotAdapter();
+            IPAddress ip = ni == null ? null : GetIPv4(ni);
+            if (ip == null) { ShaperError = "Hotspot network address not found."; return ShaperError; }
+            byte[] b = ip.GetAddressBytes();
+            string pre = b[0] + "." + b[1] + "." + b[2] + ".";
+            ShaperError = Shaper.Start(pre + "1", pre + "254", ip.ToString());
+            return ShaperError;
+        }
+
+        // ---------- connected clients ----------
+        [DllImport("iphlpapi.dll")]
+        static extern int GetIpNetTable(IntPtr table, ref int size, bool order);
+
+        static List<ClientInfo> ReadArp(int ifIndex, IPAddress own)
+        {
+            List<ClientInfo> list = new List<ClientInfo>();
+            int size = 0;
+            GetIpNetTable(IntPtr.Zero, ref size, false);
+            if (size <= 0) return list;
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (GetIpNetTable(buf, ref size, false) != 0) return list;
+                int n = Marshal.ReadInt32(buf);
+                int off = 4;
+                for (int i = 0; i < n; i++)
+                {
+                    int index = Marshal.ReadInt32(buf, off);
+                    int len = Marshal.ReadInt32(buf, off + 4);
+                    byte[] mac = new byte[8];
+                    Marshal.Copy(new IntPtr(buf.ToInt64() + off + 8), mac, 0, 8);
+                    byte[] ipb = new byte[4];
+                    Marshal.Copy(new IntPtr(buf.ToInt64() + off + 16), ipb, 0, 4);
+                    int type = Marshal.ReadInt32(buf, off + 20);
+                    off += 24;
+
+                    if (index != ifIndex || len != 6 || (type != 3 && type != 4)) continue;
+                    IPAddress ip = new IPAddress(ipb);
+                    if (ip.Equals(own) || ipb[0] >= 224 || ipb[3] == 255) continue;
+
+                    ClientInfo c = new ClientInfo();
+                    c.Ip = ip.ToString();
+                    c.Mac = BitConverter.ToString(mac, 0, 6).Replace('-', ':');
+                    list.Add(c);
+                }
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+            return list;
+        }
+
+        public List<ClientInfo> ScanClients()
+        {
+            List<ClientInfo> rows = new List<ClientInfo>();
+            NetworkInterface ni = FindHotspotAdapter();
+            if (ni == null) return rows;
+            int idx;
+            try { idx = ni.GetIPProperties().GetIPv4Properties().Index; }
+            catch { return rows; }
+            IPAddress own = GetIPv4(ni);
+            if (own == null) return rows;
+
+            rows = ReadArp(idx, own);
+
+            List<Task> tasks = new List<Task>();
+            foreach (ClientInfo row in rows)
+            {
+                ClientInfo c = row;
+                tasks.Add(Task.Factory.StartNew(delegate
+                {
+                    try
+                    {
+                        using (Ping p = new Ping())
+                        {
+                            PingReply r = p.Send(c.Ip, 400);
+                            c.Online = r.Status == IPStatus.Success;
+                        }
+                    }
+                    catch { }
+                }));
+            }
+            try { Task.WaitAll(tasks.ToArray()); } catch { }
+
+            foreach (ClientInfo row in rows)
+            {
+                ClientInfo c = row;
+                string name;
+                lock (nameCache)
+                {
+                    if (!nameCache.TryGetValue(c.Ip, out name))
+                    {
+                        nameCache[c.Ip] = null;
+                        string ipCopy = c.Ip;
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            string n = "Unknown device";
+                            try
+                            {
+                                string h = Dns.GetHostEntry(ipCopy).HostName;
+                                if (!string.IsNullOrEmpty(h) && h != ipCopy)
+                                {
+                                    int dot = h.IndexOf('.');
+                                    n = dot > 0 ? h.Substring(0, dot) : h;
+                                }
+                            }
+                            catch { }
+                            lock (nameCache) { nameCache[ipCopy] = n; }
+                        });
+                    }
+                }
+                c.Name = name ?? "Resolving...";
+            }
+            return rows;
+        }
+    }
+}

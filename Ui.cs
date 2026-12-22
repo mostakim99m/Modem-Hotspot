@@ -1,0 +1,632 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ModemHotspot
+{
+    // ---------------- theme ----------------
+    static class Pal
+    {
+        public static bool Dark;
+        public static Color Bg, Card, Input, Border, Text, Sub, Accent, Head, HeadText, HeadSub, Ok, Err, Hover, Chip, ChipText, Select;
+
+        static Pal() { Set(false); }
+
+        public static void Set(bool dark)
+        {
+            Dark = dark;
+            if (dark)
+            {
+                Bg = Color.FromArgb(22, 24, 29);
+                Card = Color.FromArgb(32, 35, 42);
+                Input = Color.FromArgb(40, 44, 53);
+                Border = Color.FromArgb(52, 56, 66);
+                Text = Color.FromArgb(235, 237, 242);
+                Sub = Color.FromArgb(150, 156, 170);
+                Accent = Color.FromArgb(96, 150, 250);
+                Head = Color.FromArgb(30, 64, 175);
+                Ok = Color.FromArgb(70, 200, 130);
+                Err = Color.FromArgb(240, 110, 110);
+                Hover = Color.FromArgb(42, 46, 56);
+                Chip = Color.FromArgb(35, 55, 100);
+                ChipText = Color.FromArgb(160, 195, 255);
+                Select = Color.FromArgb(52, 60, 80);
+            }
+            else
+            {
+                Bg = Color.FromArgb(240, 243, 248);
+                Card = Color.White;
+                Input = Color.FromArgb(246, 248, 251);
+                Border = Color.FromArgb(226, 230, 237);
+                Text = Color.FromArgb(28, 31, 38);
+                Sub = Color.FromArgb(104, 110, 124);
+                Accent = Color.FromArgb(37, 99, 235);
+                Head = Color.FromArgb(37, 99, 235);
+                Ok = Color.FromArgb(22, 150, 80);
+                Err = Color.FromArgb(205, 50, 50);
+                Hover = Color.FromArgb(241, 244, 249);
+                Chip = Color.FromArgb(225, 234, 253);
+                ChipText = Color.FromArgb(29, 78, 186);
+                Select = Color.FromArgb(214, 226, 248);
+            }
+            HeadText = Color.White;
+            HeadSub = Color.FromArgb(220, 232, 255);
+        }
+
+        public static bool SystemDark()
+        {
+            try
+            {
+                object v = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
+                return v is int && (int)v == 0;
+            }
+            catch { return false; }
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+
+        public static void DarkTitleBar(IntPtr handle, bool dark)
+        {
+            try
+            {
+                int v = dark ? 1 : 0;
+                DwmSetWindowAttribute(handle, 20, ref v, 4);
+                DwmSetWindowAttribute(handle, 19, ref v, 4);
+            }
+            catch { }
+        }
+
+        // Windows 11: rounded window corners (ignored on Windows 10).
+        public static void RoundCorners(IntPtr handle)
+        {
+            try { int v = 2; DwmSetWindowAttribute(handle, 33, ref v, 4); } catch { }
+        }
+    }
+
+    static class Glyph
+    {
+        public const string FontName = "Segoe MDL2 Assets";
+        public const string Gear = "\uE713", Min = "\uE921", Close = "\uE8BB", Power = "\uE7E8", Eye = "\uE7B3",
+            Phone = "\uE8EA", Laptop = "\uE7F8", Block = "\uE733", Chevron = "\uE70D", Wifi = "\uE701", Edit = "\uE70F";
+    }
+
+    static class Ui
+    {
+        public static float K = 1f;   // DPI scale
+        public static int S(float v) { return (int)Math.Round(v * K); }
+
+        public static string Speed(double bps)
+        {
+            if (bps < 1000) return "0 Kbps";
+            if (bps < 1000000) return (bps / 1000).ToString("0") + " Kbps";
+            return (bps / 1000000).ToString(bps < 10000000 ? "0.0" : "0") + " Mbps";
+        }
+
+        public static string Limit(int kbps)
+        {
+            if (kbps <= 0) return "No limit";
+            if (kbps < 1000) return kbps + " Kbps";
+            double m = kbps / 1000.0;
+            return m.ToString(m == Math.Floor(m) ? "0" : "0.#") + " Mbps";
+        }
+
+        public static string Bytes(long b)
+        {
+            if (b < 1024 * 1024) return (b / 1024) + " KB";
+            if (b < 1024L * 1024 * 1024) return (b / 1024.0 / 1024).ToString("0.#") + " MB";
+            return (b / 1024.0 / 1024 / 1024).ToString("0.00") + " GB";
+        }
+
+        public static readonly int[] LimitPresets = { 256, 512, 1000, 2000, 3000, 5000, 10000, 20000 };
+
+        public static GraphicsPath Round(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2;
+            if (d > r.Height) d = r.Height;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public static void GlyphText(Graphics g, string glyph, float pt, Color c, Rectangle r)
+        {
+            using (Font f = new Font(Glyph.FontName, pt))
+                TextRenderer.DrawText(g, glyph, f, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
+        public static void ThemeMenu(ToolStrip m)
+        {
+            m.Renderer = new ToolStripProfessionalRenderer(new MenuColors());
+            m.BackColor = Pal.Card;
+            m.ForeColor = Pal.Text;
+            foreach (ToolStripItem it in m.Items) ThemeItem(it);
+        }
+
+        static void ThemeItem(ToolStripItem it)
+        {
+            it.ForeColor = it.Enabled ? Pal.Text : Pal.Sub;
+            it.BackColor = Pal.Card;
+            ToolStripMenuItem mi = it as ToolStripMenuItem;
+            if (mi != null && mi.HasDropDownItems)
+            {
+                mi.DropDown.Renderer = new ToolStripProfessionalRenderer(new MenuColors());
+                mi.DropDown.BackColor = Pal.Card;
+                foreach (ToolStripItem c in mi.DropDownItems) ThemeItem(c);
+            }
+        }
+    }
+
+    class MenuColors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground { get { return Pal.Card; } }
+        public override Color ImageMarginGradientBegin { get { return Pal.Card; } }
+        public override Color ImageMarginGradientMiddle { get { return Pal.Card; } }
+        public override Color ImageMarginGradientEnd { get { return Pal.Card; } }
+        public override Color MenuItemSelected { get { return Pal.Select; } }
+        public override Color MenuItemSelectedGradientBegin { get { return Pal.Select; } }
+        public override Color MenuItemSelectedGradientEnd { get { return Pal.Select; } }
+        public override Color MenuItemBorder { get { return Pal.Select; } }
+        public override Color MenuBorder { get { return Pal.Border; } }
+        public override Color SeparatorDark { get { return Pal.Border; } }
+        public override Color SeparatorLight { get { return Pal.Border; } }
+        public override Color CheckBackground { get { return Pal.Chip; } }
+        public override Color CheckSelectedBackground { get { return Pal.Chip; } }
+        public override Color CheckPressedBackground { get { return Pal.Chip; } }
+    }
+
+    // Base for the owner-drawn parts: double buffered, no flicker.
+    class Painted : Control
+    {
+        public Painted()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+    }
+
+    // ---------------- header: title bar, power button, status ----------------
+    class Header : Painted
+    {
+        public string Status = "Hotspot is off", Sub = "";
+        public bool On, Busy;
+        public event EventHandler PowerClick, GearClick, MinClick, CloseClick;
+
+        Rectangle rPower, rGear, rMin, rClose;
+        int hover = -1;
+        float spin;
+        readonly Timer anim = new Timer();
+        readonly Font fTitle = new Font("Segoe UI Semibold", 11f);
+        readonly Font fStatus = new Font("Segoe UI Semibold", 15f);
+        readonly Font fSub = new Font("Segoe UI", 9.5f);
+
+        [DllImport("user32.dll")] static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+
+        public Header()
+        {
+            anim.Interval = 40;
+            anim.Tick += delegate { spin = (spin + 12) % 360; Invalidate(rPower); };
+        }
+
+        public void SetBusy(bool b)
+        {
+            Busy = b;
+            if (b) anim.Start(); else anim.Stop();
+            Invalidate();
+        }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            int w = Width, b = Ui.S(34);
+            rClose = new Rectangle(w - b - Ui.S(6), Ui.S(6), b, b);
+            rMin = new Rectangle(rClose.X - b, rClose.Y, b, b);
+            rGear = new Rectangle(rMin.X - b, rClose.Y, b, b);
+            rPower = new Rectangle(Ui.S(22), Ui.S(56), Ui.S(72), Ui.S(72));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Pal.Head);
+
+            Ui.GlyphText(g, Glyph.Wifi, 12f, Pal.HeadText, new Rectangle(Ui.S(16), Ui.S(8), Ui.S(26), Ui.S(30)));
+            TextRenderer.DrawText(g, AppInfo.Name, fTitle, new Point(Ui.S(44), Ui.S(13)), Pal.HeadText, TextFormatFlags.NoPadding);
+
+            DrawButton(g, rGear, Glyph.Gear, 0);
+            DrawButton(g, rMin, Glyph.Min, 1);
+            DrawButton(g, rClose, Glyph.Close, 2);
+
+            // power button
+            Rectangle p = rPower;
+            float pw = Ui.S(3);
+            using (Pen pen = new Pen(Color.FromArgb(On ? 255 : (hover == 3 ? 255 : 200), Pal.HeadText), pw))
+            {
+                if (On)
+                {
+                    using (SolidBrush br = new SolidBrush(Pal.HeadText)) g.FillEllipse(br, p);
+                }
+                else if (hover == 3)
+                {
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(40, 255, 255, 255))) g.FillEllipse(br, p);
+                }
+                if (Busy)
+                {
+                    using (Pen arc = new Pen(Pal.HeadText, pw)) g.DrawArc(arc, Inflate(p, -pw / 2), spin, 100);
+                    using (Pen faint = new Pen(Color.FromArgb(70, 255, 255, 255), pw)) g.DrawEllipse(faint, Inflate(p, -pw / 2));
+                }
+                else g.DrawEllipse(pen, Inflate(p, -pw / 2));
+            }
+            Ui.GlyphText(g, Glyph.Power, 22f, On ? Pal.Head : Pal.HeadText, p);
+
+            int tx = p.Right + Ui.S(18);
+            TextRenderer.DrawText(g, Status, fStatus, new Rectangle(tx, p.Y + Ui.S(8), Width - tx - Ui.S(10), Ui.S(32)),
+                Pal.HeadText, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, Sub, fSub, new Rectangle(tx, p.Y + Ui.S(42), Width - tx - Ui.S(10), Ui.S(40)),
+                Pal.HeadSub, TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
+        }
+
+        static RectangleF Inflate(Rectangle r, float d)
+        {
+            return new RectangleF(r.X - d, r.Y - d, r.Width + 2 * d, r.Height + 2 * d);
+        }
+
+        void DrawButton(Graphics g, Rectangle r, string glyph, int idx)
+        {
+            if (hover == idx)
+                using (SolidBrush b = new SolidBrush(idx == 2 ? Color.FromArgb(232, 17, 35) : Color.FromArgb(45, 255, 255, 255)))
+                using (GraphicsPath gp = Ui.Round(r, Ui.S(6))) g.FillPath(b, gp);
+            Ui.GlyphText(g, glyph, 10f, Pal.HeadText, r);
+        }
+
+        int Hit(Point pt)
+        {
+            if (rGear.Contains(pt)) return 0;
+            if (rMin.Contains(pt)) return 1;
+            if (rClose.Contains(pt)) return 2;
+            int cx = rPower.X + rPower.Width / 2, cy = rPower.Y + rPower.Height / 2, rr = rPower.Width / 2;
+            if ((pt.X - cx) * (pt.X - cx) + (pt.Y - cy) * (pt.Y - cy) <= rr * rr) return 3;
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = Hit(e.Location);
+            if (h != hover) { hover = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hover = -1; Invalidate(); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Hit(e.Location) < 0)
+            {
+                // drag the borderless window
+                ReleaseCapture();
+                SendMessage(FindForm().Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+            }
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            int h = Hit(e.Location);
+            EventHandler ev = h == 0 ? GearClick : h == 1 ? MinClick : h == 2 ? CloseClick : h == 3 ? PowerClick : null;
+            if (ev != null) ev(this, EventArgs.Empty);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { anim.Dispose(); fTitle.Dispose(); fStatus.Dispose(); fSub.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+
+    // ---------------- a value with a chevron that opens a menu ----------------
+    class ValueButton : Painted
+    {
+        bool hover;
+        readonly Font fBold = new Font("Segoe UI Semibold", 9.75f);
+
+        public ValueButton() { Cursor = Cursors.Hand; TabStop = true; }
+
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Pal.Card);
+            Color c = !Enabled ? Pal.Sub : (hover ? Pal.Accent : Pal.Text);
+            int chev = Ui.S(18);
+            Rectangle tr = new Rectangle(0, 0, Width - chev - Ui.S(2), Height);
+            TextRenderer.DrawText(g, Text, fBold, tr, c, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            if (Enabled) Ui.GlyphText(g, Glyph.Chevron, 8f, hover ? Pal.Accent : Pal.Sub, new Rectangle(Width - chev, 0, chev, Height));
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter || e.KeyCode == Keys.Down) OnClick(EventArgs.Empty);
+            base.OnKeyDown(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) fBold.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    // ---------------- connected devices ----------------
+    class DevView
+    {
+        public string Ip, Mac, Name;
+        public bool Online, Blocked;
+        public string Line, Chip;
+        public bool ChipActive;
+    }
+
+    class DeviceList : Painted
+    {
+        public List<DevView> Items = new List<DevView>();
+        public string Empty = "";
+        public event Action<DevView, Point> ChipClick, MenuClick;
+        public event Action<DevView> BlockClick;
+
+        int offset, hoverRow = -1, hoverPart = -1;   // part: 0 row, 1 chip, 2 block
+        readonly Font fName = new Font("Segoe UI Semibold", 10f);
+        readonly Font fLine = new Font("Segoe UI", 8.75f);
+        readonly Font fChip = new Font("Segoe UI Semibold", 8.25f);
+        readonly ToolTip tip = new ToolTip();
+
+        int RowH { get { return Ui.S(60); } }
+
+        public void SetItems(List<DevView> items)
+        {
+            Items = items;
+            int max = Math.Max(0, Items.Count * RowH - Height);
+            if (offset > max) offset = max;
+            Invalidate();
+        }
+
+        Rectangle ChipRect(int i, Graphics g, string text)
+        {
+            Size sz = TextRenderer.MeasureText(g, text, fChip);
+            int w = sz.Width + Ui.S(16), h = Ui.S(24);
+            int y = i * RowH - offset + (RowH - h) / 2;
+            return new Rectangle(Width - Ui.S(52) - w, y, w, h);
+        }
+
+        Rectangle BlockRect(int i)
+        {
+            int s = Ui.S(32);
+            return new Rectangle(Width - Ui.S(46), i * RowH - offset + (RowH - s) / 2, s, s);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Pal.Card);
+            if (Items.Count == 0)
+            {
+                TextRenderer.DrawText(g, Empty, fLine, new Rectangle(Ui.S(24), 0, Width - Ui.S(48), Height), Pal.Sub,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+                return;
+            }
+            for (int i = 0; i < Items.Count; i++)
+            {
+                int y = i * RowH - offset;
+                if (y + RowH < 0 || y > Height) continue;
+                DevView d = Items[i];
+                Rectangle row = new Rectangle(Ui.S(8), y + Ui.S(2), Width - Ui.S(16), RowH - Ui.S(4));
+                if (i == hoverRow)
+                    using (SolidBrush b = new SolidBrush(Pal.Hover)) using (GraphicsPath gp = Ui.Round(row, Ui.S(10))) g.FillPath(b, gp);
+
+                Rectangle ic = new Rectangle(Ui.S(18), y + (RowH - Ui.S(38)) / 2, Ui.S(38), Ui.S(38));
+                using (SolidBrush b = new SolidBrush(d.Blocked ? Pal.Hover : Pal.Chip)) g.FillEllipse(b, ic);
+                string lower = (d.Name ?? "").ToLowerInvariant();
+                bool pc = lower.Contains("pc") || lower.Contains("laptop") || lower.Contains("desktop") || lower.Contains("book") || lower.Contains("win");
+                Ui.GlyphText(g, pc ? Glyph.Laptop : Glyph.Phone, 12f, d.Blocked ? Pal.Sub : Pal.ChipText, ic);
+
+                int tx = ic.Right + Ui.S(12);
+                Rectangle chip = ChipRect(i, g, d.Chip);
+                int tw = chip.X - tx - Ui.S(8);
+                TextRenderer.DrawText(g, d.Name, fName, new Rectangle(tx, y + Ui.S(11), tw, Ui.S(20)),
+                    d.Blocked ? Pal.Sub : Pal.Text, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(g, d.Line, fLine, new Rectangle(tx, y + Ui.S(32), tw, Ui.S(18)),
+                    d.Online ? Pal.Sub : Color.FromArgb(150, Pal.Sub), TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+
+                Color cb = d.Blocked ? Color.FromArgb(Pal.Dark ? 70 : 30, Pal.Err) : (d.ChipActive ? Pal.Chip : Pal.Hover);
+                Color ct = d.Blocked ? Pal.Err : (d.ChipActive ? Pal.ChipText : Pal.Sub);
+                if (i == hoverRow && hoverPart == 1) cb = ControlPaint.Dark(cb, 0.02f);
+                using (SolidBrush b = new SolidBrush(cb)) using (GraphicsPath gp = Ui.Round(chip, Ui.S(8))) g.FillPath(b, gp);
+                if (i == hoverRow && hoverPart == 1)
+                    using (Pen p = new Pen(ct)) using (GraphicsPath gp = Ui.Round(chip, Ui.S(8))) g.DrawPath(p, gp);
+                TextRenderer.DrawText(g, d.Chip, fChip, chip, ct, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+                Rectangle br = BlockRect(i);
+                if (i == hoverRow && hoverPart == 2)
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(Pal.Dark ? 70 : 30, Pal.Err))) g.FillEllipse(b, br);
+                Ui.GlyphText(g, Glyph.Block, 11f, d.Blocked || (i == hoverRow && hoverPart == 2) ? Pal.Err : Pal.Sub, br);
+            }
+            int total = Items.Count * RowH;
+            if (total > Height)
+            {
+                int bh = Math.Max(Ui.S(30), Height * Height / total);
+                int by = (Height - bh) * offset / (total - Height);
+                using (SolidBrush b = new SolidBrush(Pal.Border))
+                using (GraphicsPath gp = Ui.Round(new Rectangle(Width - Ui.S(5), by, Ui.S(3), bh), Ui.S(1.5f))) g.FillPath(b, gp);
+            }
+        }
+
+        void HitTest(Point pt, out int row, out int part)
+        {
+            row = -1; part = -1;
+            if (Items.Count == 0) return;
+            int i = (pt.Y + offset) / RowH;
+            if (i < 0 || i >= Items.Count) return;
+            row = i; part = 0;
+            using (Graphics g = CreateGraphics())
+                if (ChipRect(i, g, Items[i].Chip).Contains(pt)) part = 1;
+            if (BlockRect(i).Contains(pt)) part = 2;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int r, p;
+            HitTest(e.Location, out r, out p);
+            if (r != hoverRow || p != hoverPart)
+            {
+                hoverRow = r; hoverPart = p;
+                Cursor = p == 1 || p == 2 ? Cursors.Hand : Cursors.Default;
+                string t = p == 1 ? "Speed limit for this device" : p == 2 ? (Items[r].Blocked ? "Unblock" : "Block internet for this device") : "";
+                tip.SetToolTip(this, t);
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hoverRow = -1; hoverPart = -1; Invalidate(); }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            int r, p;
+            HitTest(e.Location, out r, out p);
+            if (r < 0) return;
+            DevView d = Items[r];
+            Point screen = PointToScreen(e.Location);
+            if (e.Button == MouseButtons.Right) { if (MenuClick != null) MenuClick(d, screen); return; }
+            if (p == 1 && ChipClick != null) ChipClick(d, screen);
+            else if (p == 2 && BlockClick != null) BlockClick(d);
+            else if (p == 0 && MenuClick != null) MenuClick(d, screen);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int max = Math.Max(0, Items.Count * RowH - Height);
+            offset = Math.Max(0, Math.Min(max, offset - e.Delta / 3));
+            Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { fName.Dispose(); fLine.Dispose(); fChip.Dispose(); tip.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+
+    // ---------------- small dialogs ----------------
+    class ThemedForm : Form
+    {
+        public ThemedForm()
+        {
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Segoe UI", 9.5f);
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Pal.Bg; ForeColor = Pal.Text;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Pal.DarkTitleBar(Handle, Pal.Dark);
+        }
+
+        public static void Style(Control root)
+        {
+            foreach (Control c in root.Controls)
+            {
+                if (c is Button)
+                {
+                    Button b = (Button)c;
+                    b.FlatStyle = FlatStyle.Flat; b.UseVisualStyleBackColor = false; b.Cursor = Cursors.Hand;
+                    bool primary = "primary".Equals(b.Tag);
+                    b.BackColor = primary ? Pal.Accent : Pal.Input;
+                    b.ForeColor = primary ? Color.White : Pal.Text;
+                    b.FlatAppearance.BorderColor = primary ? Pal.Accent : Pal.Border;
+                }
+                else if (c is TextBox) { ((TextBox)c).BorderStyle = BorderStyle.FixedSingle; c.BackColor = Pal.Input; c.ForeColor = Pal.Text; }
+                else if (c is ComboBox) { ((ComboBox)c).FlatStyle = FlatStyle.Flat; c.BackColor = Pal.Input; c.ForeColor = Pal.Text; }
+                else if (c is ListBox) { ((ListBox)c).BorderStyle = BorderStyle.FixedSingle; c.BackColor = Pal.Input; c.ForeColor = Pal.Text; }
+                else if (c is CheckBox) { ((CheckBox)c).FlatStyle = FlatStyle.Flat; c.ForeColor = Pal.Text; c.BackColor = root.BackColor; }
+                else if (c is LinkLabel) { LinkLabel l = (LinkLabel)c; l.LinkColor = l.ActiveLinkColor = l.VisitedLinkColor = Pal.Accent; l.BackColor = root.BackColor; }
+                else if (c is Label) { c.BackColor = root.BackColor; c.ForeColor = "sub".Equals(c.Tag) ? Pal.Sub : ("head".Equals(c.Tag) ? Pal.Accent : Pal.Text); }
+                else if (c is Panel) { Style(c); }
+            }
+        }
+    }
+
+    class PromptForm : ThemedForm
+    {
+        readonly TextBox box;
+
+        PromptForm(string title, string label, string value)
+        {
+            Text = title;
+            ClientSize = new Size(Ui.S(340), Ui.S(140));
+            Label l = new Label(); l.Text = label; l.AutoSize = true; l.Location = new Point(Ui.S(16), Ui.S(16));
+            box = new TextBox(); box.Text = value; box.Location = new Point(Ui.S(16), Ui.S(42)); box.Width = Ui.S(308);
+            Button ok = new Button(); ok.Text = "OK"; ok.Tag = "primary"; ok.DialogResult = DialogResult.OK;
+            ok.SetBounds(Ui.S(158), Ui.S(92), Ui.S(80), Ui.S(30));
+            Button cancel = new Button(); cancel.Text = "Cancel"; cancel.DialogResult = DialogResult.Cancel;
+            cancel.SetBounds(Ui.S(244), Ui.S(92), Ui.S(80), Ui.S(30));
+            Controls.AddRange(new Control[] { l, box, ok, cancel });
+            AcceptButton = ok; CancelButton = cancel;
+            Style(this);
+        }
+
+        public static string Ask(IWin32Window owner, string title, string label, string value)
+        {
+            using (PromptForm f = new PromptForm(title, label, value))
+                return f.ShowDialog(owner) == DialogResult.OK ? f.box.Text.Trim() : null;
+        }
+    }
+
+    class AboutForm : ThemedForm
+    {
+        public AboutForm(Icon icon)
+        {
+            Text = "About " + AppInfo.Name;
+            ClientSize = new Size(Ui.S(400), Ui.S(250));
+            if (icon != null)
+            {
+                Icon = icon;
+                PictureBox pb = new PictureBox();
+                pb.SetBounds(Ui.S(24), Ui.S(22), Ui.S(52), Ui.S(52));
+                pb.SizeMode = PictureBoxSizeMode.Zoom;
+                pb.Image = new Icon(icon, 48, 48).ToBitmap();
+                Controls.Add(pb);
+            }
+            Label t = new Label(); t.Text = AppInfo.Name; t.Font = new Font("Segoe UI Semibold", 15f);
+            t.AutoSize = true; t.Location = new Point(Ui.S(90), Ui.S(20));
+            Label v = new Label(); v.Text = "Version " + AppInfo.Version; v.Tag = "sub"; v.AutoSize = true; v.Location = new Point(Ui.S(92), Ui.S(54));
+            Label d = new Label();
+            d.Text = "Share your USB modem, mobile broadband or LAN internet as a WiFi hotspot. " +
+                     "Shows connected devices with their speed and data, with speed limits and blocking per device.";
+            d.SetBounds(Ui.S(24), Ui.S(92), Ui.S(352), Ui.S(60));
+            Label dev = new Label(); dev.Text = "Developed by " + AppInfo.Developer; dev.Tag = "head";
+            dev.Font = new Font("Segoe UI Semibold", 10.5f); dev.AutoSize = true; dev.Location = new Point(Ui.S(24), Ui.S(160));
+            Label w = new Label(); w.Text = "Speed limits use WinDivert (LGPL v3), reqrypt.org/windivert.html"; w.Tag = "sub";
+            w.AutoSize = true; w.Location = new Point(Ui.S(24), Ui.S(186));
+            Button ok = new Button(); ok.Text = "OK"; ok.Tag = "primary"; ok.DialogResult = DialogResult.OK;
+            ok.SetBounds(Ui.S(296), Ui.S(206), Ui.S(80), Ui.S(30));
+            Controls.AddRange(new Control[] { t, v, d, dev, w, ok });
+            AcceptButton = ok; CancelButton = ok;
+            Style(this);
+        }
+    }
+}
