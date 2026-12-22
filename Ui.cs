@@ -632,8 +632,8 @@ namespace ModemHotspot
             d.SetBounds(Ui.S(24), Ui.S(92), Ui.S(352), Ui.S(60));
             Label dev = new Label(); dev.Text = "Developed by " + AppInfo.Developer; dev.Tag = "head";
             dev.Font = new Font("Segoe UI Semibold", 10.5f); dev.AutoSize = true; dev.Location = new Point(Ui.S(24), Ui.S(160));
-            Label w = new Label(); w.Text = "Speed limits use WinDivert (LGPL v3), reqrypt.org/windivert.html"; w.Tag = "sub";
-            w.AutoSize = true; w.Location = new Point(Ui.S(24), Ui.S(186));
+            Label w = new Label(); w.Text = "Speed limits use WinDivert (LGPL v3)."; w.Tag = "sub";
+            w.SetBounds(Ui.S(24), Ui.S(186), Ui.S(260), Ui.S(20));
             Button ok = new Button(); ok.Text = "OK"; ok.Tag = "primary"; ok.DialogResult = DialogResult.OK;
             ok.SetBounds(Ui.S(296), Ui.S(206), Ui.S(80), Ui.S(30));
             Controls.AddRange(new Control[] { t, v, d, dev, w, ok });

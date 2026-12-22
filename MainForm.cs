@@ -20,7 +20,7 @@ namespace ModemHotspot
         TextBox txtSsid, txtPass;
         Label eye;
         ValueButton btnSource, btnLimit;
-        Label lblDevices, lblFooter;
+        Label lblDevices;
         DeviceList list;
         NotifyIcon tray;
         ContextMenuStrip trayMenu;
@@ -205,15 +205,8 @@ namespace ModemHotspot
             lblDevices.Font = new Font("Segoe UI Semibold", 9.5f);
             Controls.Add(lblDevices);
 
-            lblFooter = new Label();
-            lblFooter.Text = "Developed by " + AppInfo.Developer;
-            lblFooter.TextAlign = ContentAlignment.MiddleCenter;
-            lblFooter.SetBounds(0, ClientSize.Height - Ui.S(28), w, Ui.S(24));
-            lblFooter.Font = new Font("Segoe UI", 8.5f);
-            Controls.Add(lblFooter);
-
             list = new DeviceList();
-            list.SetBounds(0, lblDevices.Bottom + Ui.S(6), w, lblFooter.Top - lblDevices.Bottom - Ui.S(10));
+            list.SetBounds(0, lblDevices.Bottom + Ui.S(6), w, ClientSize.Height - lblDevices.Bottom - Ui.S(6));
             list.ChipClick += delegate(DevView d, Point p) { DeviceLimitMenu(d).Show(p); };
             list.BlockClick += delegate(DevView d) { ToggleBlock(d); };
             list.MenuClick += delegate(DevView d, Point p) { DeviceMenu(d).Show(p); };
@@ -281,7 +274,6 @@ namespace ModemHotspot
             eye.BackColor = Pal.Card;
             eye.ForeColor = showPass ? Pal.Accent : Pal.Sub;
             lblDevices.BackColor = Pal.Bg; lblDevices.ForeColor = Pal.Sub;
-            lblFooter.BackColor = Pal.Bg; lblFooter.ForeColor = Pal.Sub;
             Ui.ThemeMenu(trayMenu);
             header.Invalidate(); rows.Invalidate(); btnSource.Invalidate(); btnLimit.Invalidate(); list.Invalidate();
         }
@@ -305,7 +297,9 @@ namespace ModemHotspot
                 double down = 0, up = 0;
                 foreach (DeviceStats s in stats.Values) { down += s.RateDown; up += s.RateUp; }
                 header.Status = "Hotspot is on";
-                header.Sub = n + (n == 1 ? " device" : " devices") + "  \u00B7  \u2193 " + Ui.Speed(down) + "  \u2191 " + Ui.Speed(up) +
+                bool measured = engine.Shaper.Running || demo;
+                header.Sub = n + (n == 1 ? " device" : " devices") +
+                    (measured ? "  \u00B7  \u2193 " + Ui.Speed(down) + "  \u2191 " + Ui.Speed(up) : "") +
                     (engine.ShaperError != null && !demo ? "\nSpeed limit off: " + engine.ShaperError : "");
             }
             else
@@ -476,9 +470,34 @@ namespace ModemHotspot
 
         static long Bps(int kbps) { return kbps < 0 ? -1 : kbps * 1000L; }
 
+        // The limiter (WinDivert) runs only while a limit or a block is set: without one the hotspot
+        // works exactly like plain Internet Connection Sharing.
+        bool NeedShaper()
+        {
+            if (cfg.DownKbps > 0 || cfg.UpKbps > 0) return true;
+            foreach (DeviceRule r in cfg.Devices.Values)
+                if (r.Blocked || r.DownKbps > 0 || r.UpKbps > 0) return true;
+            return false;
+        }
+
+        void EnsureShaper()
+        {
+            if (!engine.Running) return;
+            bool need = NeedShaper();
+            if (need && !engine.Shaper.Running) engine.StartShaper();
+            else if (!need && engine.Shaper.Running)
+            {
+                engine.Shaper.Stop();
+                engine.ShaperError = null;
+                stats = new Dictionary<string, DeviceStats>();
+            }
+            else if (!need) engine.ShaperError = null;
+        }
+
         // Sends the saved limits to the limiter, for every device it knows by IP.
         void PushRules()
         {
+            EnsureShaper();
             if (!engine.Shaper.Running) return;
             engine.Shaper.SetDefaults(cfg.DownKbps * 1000L, cfg.UpKbps * 1000L);
             foreach (ClientInfo c in clients)
@@ -626,7 +645,7 @@ namespace ModemHotspot
             string err = engine.Start(cfg.Ssid, cfg.Pass, cfg.Modem, delegate { Application.DoEvents(); });
             if (err != null) { Fail("Could not turn on: " + err); return; }
 
-            engine.StartShaper();
+            engine.ShaperError = null;
             clients = new List<ClientInfo>();
             stats = new Dictionary<string, DeviceStats>();
             onlineSet.Clear();
@@ -655,10 +674,11 @@ namespace ModemHotspot
         // ---------- settings ----------
         void OpenSettings()
         {
-            string limiter = engine.Running
-                ? (engine.ShaperError == null ? "Speed limiter is active." : "Speed limiter is off: " + engine.ShaperError)
-                : (File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "WinDivert.dll"))
-                    ? "Limits apply while the hotspot is on." : "WinDivert.dll is missing next to the program: limits will not work.");
+            string limiter = !File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "WinDivert.dll"))
+                ? "WinDivert.dll is missing next to the program: limits and blocking will not work."
+                : engine.ShaperError != null ? "Speed limiter is off: " + engine.ShaperError
+                : engine.Shaper.Running ? "Speed limiter is active."
+                : "The speed limiter runs only while a limit or a block is set.";
             using (SettingsForm f = new SettingsForm(cfg, limiter, knownNames, appIcon))
             {
                 if (f.ShowDialog(this) == DialogResult.OK)

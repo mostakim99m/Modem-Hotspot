@@ -29,7 +29,7 @@ Requires 64-bit Windows 10 or 11 with a WiFi adapter, and administrator rights.
 
 ## How it works
 
-The hotspot is a Wi-Fi Direct access point shared with Windows Internet Connection Sharing. Windows has no way to limit the speed of shared traffic (its QoS policies only pace the PC's own programs), so speed limits and blocking use [WinDivert](https://reqrypt.org/windivert.html): the hotspot devices' packets are held back until their speed allows. WinDivert's signed driver (`WinDivert64.sys`) ships with the app and is loaded only while the hotspot is on.
+The hotspot is a Wi-Fi Direct access point shared with Windows Internet Connection Sharing. Windows has no way to limit the speed of shared traffic (its QoS policies only pace the PC's own programs), so speed limits and blocking use [WinDivert](https://reqrypt.org/windivert.html): the hotspot devices' packets are held back until their speed allows. WinDivert's signed driver (`WinDivert64.sys`) ships with the app and runs only while a limit or a block is set; without one the hotspot is plain Internet Connection Sharing. Live speed and data use per device are shown while the limiter runs.
 
 ## Building
 

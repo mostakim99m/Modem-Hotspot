@@ -116,18 +116,17 @@ namespace ModemHotspot
             netFirst = ToUint(first); netLast = ToUint(last); hostIp = ToUint(host);
             string range = "{0} >= " + first + " and {0} <= " + last + " and {0} != " + host;
             string client = "((" + string.Format(range, "ip.SrcAddr") + ") or (" + string.Format(range, "ip.DstAddr") + "))";
-            // Relayed traffic is in the forward layer; the network layer only needs what ICS might
-            // terminate locally on the way through, never the device <-> this PC traffic (DNS, shares).
-            string fwd = "ip and " + client;
+            // Network layer only. Internet Connection Sharing is a NAT: it takes the devices' packets in
+            // and sends fresh ones out, so both legs are "local" packets here. The forward layer must not
+            // be used - reinjecting there goes through the NAT again and the devices lose internet
+            // (WinDivert docs: do not mix the forward layer with the Windows NAT).
+            // Device <-> this PC traffic (DNS, shares) is never touched.
             string net = "ip and " + client + " and ip.SrcAddr != " + host + " and ip.DstAddr != " + host;
             try
             {
-                IntPtr h1 = WinDivert.WinDivertOpen(fwd, WinDivert.LayerForward, 0, 0);
-                if (h1 == WinDivert.Invalid) return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ").";
-                handles.Add(h1);
-                IntPtr h2 = WinDivert.WinDivertOpen(net, WinDivert.LayerNetwork, 0, 0);
-                if (h2 == WinDivert.Invalid) { Stop(); return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ")."; }
-                handles.Add(h2);
+                IntPtr h = WinDivert.WinDivertOpen(net, WinDivert.LayerNetwork, 0, 0);
+                if (h == WinDivert.Invalid) return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ").";
+                handles.Add(h);
             }
             catch (DllNotFoundException) { Stop(); return "WinDivert.dll was not found next to the program."; }
             catch (BadImageFormatException) { Stop(); return "WinDivert does not match this Windows (64-bit Windows on x64 is needed)."; }
