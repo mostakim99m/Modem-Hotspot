@@ -39,6 +39,7 @@ namespace ModemHotspot
         long lastBytes;
 
         const int RowH = 46;
+        public bool DemoSettings;   // README picture of the settings window
 
         public MainForm(bool autostart, bool demo)
         {
@@ -100,7 +101,8 @@ namespace ModemHotspot
 
             Shown += delegate
             {
-                if (demo) Demo(); else AutoStartOnce();
+                if (demo) { Demo(); if (DemoSettings) BeginInvoke(new Action(OpenSettings)); }
+                else AutoStartOnce();
             };
         }
 

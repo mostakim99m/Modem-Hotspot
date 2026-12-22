@@ -76,7 +76,9 @@ namespace ModemHotspot
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainForm(autostart, demo));
+                MainForm main = new MainForm(autostart, demo);
+                main.DemoSettings = demo && Array.IndexOf(args, "--settings") >= 0;
+                Application.Run(main);
             }
             return 0;
         }

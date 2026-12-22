@@ -37,6 +37,17 @@ jobs:
             $bmp.Save("shots\theme$t.png")
             Stop-Process -Id $p.Id -Force; Start-Sleep 2
           }
+      - name: Capture the settings window
+        run: |
+          "Theme=1" | Set-Content "$env:APPDATA\ModemHotspot.ini"
+          $p = Start-Process .\ModemHotspot.exe -ArgumentList "--demo", "--settings" -PassThru
+          Start-Sleep 10
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("shots\settings.png")
+          Stop-Process -Id $p.Id -Force
       - name: Commit
         run: |
           git config user.name "github-actions[bot]"
