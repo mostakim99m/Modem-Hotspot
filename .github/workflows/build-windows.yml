@@ -139,22 +139,24 @@ jobs:
       - name: Test the speed limiter (WinDivert) on this machine
         run: |
           $exe = "dist\app\ModemHotspot.exe"
-          $ip = (Resolve-DnsName speed.cloudflare.com -Type A | Where-Object { $_.IPAddress } | Select-Object -First 1).IPAddress
-          $url = "https://speed.cloudflare.com/__down?bytes=12000000"
-          $free = [double](curl.exe -s --resolve "speed.cloudflare.com:443:$ip" -o NUL -w "%{speed_download}" $url)
+          $hostName = "nodejs.org"
+          $ip = (Resolve-DnsName $hostName -Type A | Where-Object { $_.IPAddress } | Select-Object -First 1).IPAddress
+          $url = "https://nodejs.org/dist/v20.11.0/node-v20.11.0-win-x64.zip"
+          $pin = "${hostName}:443:$ip"
+          $free = [double](curl.exe -s -r 0-11999999 --resolve $pin -o NUL -w "%{speed_download}" $url)
           $res = "$env:TEMP\shaper.txt"
           Remove-Item $res -ErrorAction SilentlyContinue
           $p = Start-Process $exe -ArgumentList "--shaper-test", $ip, "4000", "40", $res -PassThru
           for ($i = 0; $i -lt 20 -and -not (Test-Path $res); $i++) { Start-Sleep 1 }
           Get-Content $res
           if ((Get-Content $res -Raw) -notmatch "STARTED") { Write-Error "limiter did not start"; exit 1 }
-          $lim = [double](curl.exe -s --max-time 35 --resolve "speed.cloudflare.com:443:$ip" -o NUL -w "%{speed_download}" $url)
+          $lim = [double](curl.exe -s -r 0-11999999 --max-time 35 --resolve $pin -o NUL -w "%{speed_download}" $url)
           $p.WaitForExit(60000) | Out-Null
           Get-Content $res
           "Without limit: {0:N1} Mbps   with a 4 Mbps limit: {1:N2} Mbps" -f ($free * 8 / 1e6), ($lim * 8 / 1e6)
           $mbps = $lim * 8 / 1e6
           if ($mbps -lt 2.5 -or $mbps -gt 4.6) { Write-Error "limit not right: $mbps Mbps"; exit 1 }
-          $after = [double](curl.exe -s --resolve "speed.cloudflare.com:443:$ip" -o NUL -w "%{speed_download}" $url)
+          $after = [double](curl.exe -s -r 0-11999999 --resolve $pin -o NUL -w "%{speed_download}" $url)
           "After the test (limiter closed): {0:N1} Mbps" -f ($after * 8 / 1e6)
           if ($after * 8 / 1e6 -lt 8) { Write-Error "traffic still slow after the limiter closed"; exit 1 }
 
