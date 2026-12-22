@@ -92,7 +92,7 @@ namespace ModemHotspot
     {
         public const string FontName = "Segoe MDL2 Assets";
         public const string Gear = "\uE713", Min = "\uE921", Close = "\uE8BB", Power = "\uE7E8", Eye = "\uE7B3",
-            Phone = "\uE8EA", Laptop = "\uE7F8", Block = "\uE733", Chevron = "\uE70D", Wifi = "\uE701", Edit = "\uE70F";
+            Phone = "\uE8EA", Laptop = "\uE7F8", Chevron = "\uE70D", Wifi = "\uE701", Edit = "\uE70F";
     }
 
     static class Ui
@@ -460,7 +460,7 @@ namespace ModemHotspot
                 Rectangle br = BlockRect(i);
                 if (i == hoverRow && hoverPart == 2)
                     using (SolidBrush b = new SolidBrush(Color.FromArgb(Pal.Dark ? 70 : 30, Pal.Err))) g.FillEllipse(b, br);
-                Ui.GlyphText(g, Glyph.Block, 11f, d.Blocked || (i == hoverRow && hoverPart == 2) ? Pal.Err : Pal.Sub, br);
+                DrawBan(g, br, d.Blocked || (i == hoverRow && hoverPart == 2) ? Pal.Err : Pal.Sub);
             }
             int total = Items.Count * RowH;
             if (total > Height)
@@ -469,6 +469,18 @@ namespace ModemHotspot
                 int by = (Height - bh) * offset / (total - Height);
                 using (SolidBrush b = new SolidBrush(Pal.Border))
                 using (GraphicsPath gp = Ui.Round(new Rectangle(Width - Ui.S(5), by, Ui.S(3), bh), Ui.S(1.5f))) g.FillPath(b, gp);
+            }
+        }
+
+        // "no entry" sign, drawn (icon fonts differ between Windows versions)
+        static void DrawBan(Graphics g, Rectangle r, Color c)
+        {
+            float d = Ui.S(16), x = r.X + (r.Width - d) / 2f, y = r.Y + (r.Height - d) / 2f;
+            using (Pen p = new Pen(c, Ui.S(1.6f)))
+            {
+                g.DrawEllipse(p, x, y, d, d);
+                float o = d * 0.1464f;   // 45 degrees on the circle
+                g.DrawLine(p, x + o, y + o, x + d - o, y + d - o);
             }
         }
 

@@ -223,7 +223,7 @@ namespace ModemHotspot
         void PaintRows(Graphics g)
         {
             g.Clear(Pal.Card);
-            string[] labels = { "WiFi name", "Password", "Internet from", "Speed limit (each device)" };
+            string[] labels = { "WiFi name", "Password", "Internet from", "Limit per device" };
             using (Font f = new Font("Segoe UI", 9.75f))
                 for (int i = 0; i < labels.Length; i++)
                 {
