@@ -93,6 +93,19 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "Modem Hotspot $v"
 
+      - name: Check the PowerShell scripts inside Core.cs
+        run: |
+          $src = Get-Content Core.cs -Raw
+          $found = [regex]::Matches($src, 'const string (\w+Script) = @"(.*?)";', 'Singleline')
+          if ($found.Count -lt 2) { Write-Error "scripts not found"; exit 1 }
+          foreach ($m in $found) {
+            $code = $m.Groups[2].Value.Replace('""', '"')
+            $tok = $null; $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tok, [ref]$errs) | Out-Null
+            if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host $_ }; Write-Error "$($m.Groups[1].Value) has syntax errors"; exit 1 }
+            Write-Host "$($m.Groups[1].Value): OK"
+          }
+
       - name: Get WinDivert (speed limits)
         run: |
           $ver = "2.2.2"

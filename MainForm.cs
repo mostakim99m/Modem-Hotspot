@@ -651,6 +651,9 @@ namespace ModemHotspot
             onlineSet.Clear();
             lastActive = DateTime.Now; lastBytes = 0;
             PushRules();
+            engine.Log(NeedShaper()
+                ? (engine.Shaper.Running ? "Speed limiter: on" : "Speed limiter: failed - " + engine.ShaperError)
+                : "Speed limiter: off (no limit or block set)");
             scanTimer.Start(); rateTimer.Start();
             ScanTick();
             if (!Visible) tray.ShowBalloonTip(2500, AppInfo.Name, "Hotspot '" + cfg.Ssid + "' is on.", ToolTipIcon.Info);

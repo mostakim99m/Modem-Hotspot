@@ -164,6 +164,9 @@ try {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
   $null=[Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]
   $null=[Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]
+  function Wfd { @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual*' }) }
+  $before=@{}
+  foreach($a in Wfd){ $before[[string]$a.InterfaceGuid]=[string]$a.Status; Write-Output ('LOG before: ' + $a.Name + ' | ' + $a.InterfaceDescription + ' | ' + $a.Status) }
   $p = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
   $p.Advertisement.IsAutonomousGroupOwnerEnabled = $true
   $p.Advertisement.LegacySettings.IsEnabled = $true
@@ -180,23 +183,44 @@ try {
   }
   if(-not $ok){ throw ('Wi-Fi Direct hotspot could not start (status ' + $p.Status + '). Make sure WiFi is turned ON.') }
 
+  # The adapter of THIS access point: the Wi-Fi Direct adapter that appeared or came up after Start().
+  # (Windows keeps several; sharing the wrong one gives devices an address but no internet.)
   $priv=$null
-  for($i=0;$i -lt 20 -and -not $priv;$i++){
-    $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual*' } | Sort-Object @{Expression={$_.Status -eq 'Up'};Descending=$true} | Select-Object -First 1
-    if($a){ $priv=$a.Name } else { Start-Sleep -Milliseconds 500 }
+  for($i=0;$i -lt 30 -and -not $priv;$i++){
+    $new = @(Wfd | Where-Object { $_.Status -eq 'Up' -and ((-not $before.ContainsKey([string]$_.InterfaceGuid)) -or $before[[string]$_.InterfaceGuid] -ne 'Up') })
+    if($new.Count -ge 1){ $priv=$new[0].Name; Write-Output ('LOG hotspot adapter (came up): ' + $priv + ' | ' + $new[0].InterfaceDescription) }
+    else { Start-Sleep -Milliseconds 500 }
   }
+  if(-not $priv){
+    $a = Wfd | Sort-Object @{Expression={$_.Status -eq 'Up'};Descending=$true} | Select-Object -First 1
+    if($a){ $priv=$a.Name; Write-Output ('LOG hotspot adapter (guess, none came up): ' + $priv + ' | ' + $a.Status) }
+  }
+  foreach($a in Wfd){ Write-Output ('LOG after: ' + $a.Name + ' | ' + $a.InterfaceDescription + ' | ' + $a.Status) }
   if(-not $priv){ throw 'Wi-Fi Direct virtual adapter not found.' }
 
   regsvr32 /s hnetcfg.dll
   $m = New-Object -ComObject HNetCfg.HNetShare
   function All { foreach($c2 in $m.EnumEveryConnection){ [pscustomobject]@{N=$m.NetConnectionProps.Invoke($c2).Name;C=$c2} } }
-  foreach($x in @(All)){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($x.C); if($g.SharingEnabled){$g.DisableSharing()} }
+  foreach($x in @(All)){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($x.C); if($g.SharingEnabled){ Write-Output ('LOG was shared before: ' + $x.N + ' (type ' + $g.SharingConnectionType + ')'); $g.DisableSharing()} }
   $pc = @(All) | Where-Object { $_.N -eq $Pub } | Select-Object -First 1
   $qc = @(All) | Where-Object { $_.N -eq $priv } | Select-Object -First 1
   if(-not $pc){ throw ('Modem connection not found: ' + $Pub) }
   if(-not $qc){ throw ('Hotspot adapter not found in sharing list: ' + $priv + '. Available: ' + ((@(All) | ForEach-Object { $_.N }) -join ', ')) }
   $m.INetSharingConfigurationForINetConnection.Invoke($pc.C).EnableSharing(0)
   $m.INetSharingConfigurationForINetConnection.Invoke($qc.C).EnableSharing(1)
+  Write-Output ('LOG sharing: ' + $Pub + ' -> ' + $priv)
+  $ip=$null
+  for($i=0;$i -lt 10 -and -not $ip;$i++){
+    $ip = (Get-NetIPAddress -InterfaceAlias $priv -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
+    if(-not $ip){ Start-Sleep -Milliseconds 500 }
+  }
+  Write-Output ('LOG hotspot address: ' + $ip)
+  $cfg = Get-NetIPConfiguration -InterfaceAlias $Pub -ErrorAction SilentlyContinue
+  if($cfg){ Write-Output ('LOG internet adapter: ' + $Pub + ' | ' + $cfg.InterfaceDescription + ' | IPv4 ' + (($cfg.IPv4Address | ForEach-Object { $_.IPAddress }) -join ',') + ' | gateway ' + (($cfg.IPv4DefaultGateway | ForEach-Object { $_.NextHop }) -join ',') + ' | DNS ' + (($cfg.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses }) -join ',')) }
+  $def = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1
+  if($def){ Write-Output ('LOG default route via: ' + $def.InterfaceAlias + ' (' + $def.NextHop + ')') }
+  $svcState = (Get-Service SharedAccess -ErrorAction SilentlyContinue).Status
+  Write-Output ('LOG ICS service: ' + $svcState)
   Write-Output 'READY'
   while($true){ Start-Sleep -Seconds 1 }
 } catch {
@@ -285,9 +309,33 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
 
         // ---------- start / stop ----------
         // Returns null on success, otherwise an error message.
+        // Diagnostics of the last start, %AppData%\ModemHotspot.log (Settings > Diagnostics log).
+        readonly List<string> log = new List<string>();
+        public static string LogPath
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ModemHotspot.log"); }
+        }
+
+        public void Log(string line)
+        {
+            lock (lk) { log.Add(line); }
+            WriteLog();
+        }
+
+        void WriteLog()
+        {
+            try { lock (lk) { File.WriteAllLines(LogPath, log.ToArray()); } } catch { }
+        }
+
         public string Start(string ssid, string pass, string modem, Action pump)
         {
-            lock (lk) { svcMsg = null; }
+            lock (lk)
+            {
+                svcMsg = null;
+                log.Clear();
+                log.Add("Modem Hotspot " + AppInfo.Version + "  -  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                log.Add("Windows " + Environment.OSVersion.Version + "  -  internet from: " + modem);
+            }
             string path = Path.Combine(Path.GetTempPath(), "mh_svc.ps1");
             try { File.WriteAllText(path, ServiceScript, new UTF8Encoding(true)); }
             catch (Exception ex) { return ex.Message; }
@@ -297,7 +345,11 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             svc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
             {
                 if (e.Data == null) return;
-                lock (lk) { if (e.Data.StartsWith("READY") || e.Data.StartsWith("ERR")) svcMsg = e.Data; }
+                lock (lk)
+                {
+                    if (e.Data.StartsWith("LOG ")) log.Add(e.Data.Substring(4));
+                    else if (e.Data.StartsWith("READY") || e.Data.StartsWith("ERR")) svcMsg = e.Data;
+                }
             };
             try { svc.Start(); svc.BeginOutputReadLine(); }
             catch (Exception ex) { svc = null; return ex.Message; }
@@ -317,8 +369,11 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             {
                 KillSvc();
                 ResetSharing();
-                return msg != null ? msg.Replace("ERR ", "") : "No response from the hotspot service.";
+                string err = msg != null ? msg.Replace("ERR ", "") : "No response from the hotspot service.";
+                Log("FAILED: " + err);
+                return err;
             }
+            Log("Started.");
             Running = true;
             return null;
         }

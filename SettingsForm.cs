@@ -71,6 +71,14 @@ namespace ModemHotspot
             about.Location = new Point(x, ClientSize.Height - Ui.S(38));
             about.LinkClicked += delegate { using (AboutForm f = new AboutForm(Icon)) f.ShowDialog(this); };
             Controls.Add(about);
+            LinkLabel diag = new LinkLabel(); diag.Text = "Diagnostics log"; diag.AutoSize = true;
+            diag.Location = new Point(x + Ui.S(60), ClientSize.Height - Ui.S(38));
+            diag.LinkClicked += delegate
+            {
+                if (System.IO.File.Exists(HotspotEngine.LogPath)) System.Diagnostics.Process.Start("notepad.exe", "\"" + HotspotEngine.LogPath + "\"");
+                else MessageBox.Show(this, "No log yet. Turn the hotspot on once.", AppInfo.Name);
+            };
+            Controls.Add(diag);
 
             Button save = new Button(); save.Text = "Save"; save.Tag = "primary";
             save.SetBounds(w - x - Ui.S(176), ClientSize.Height - Ui.S(46), Ui.S(84), Ui.S(32));
