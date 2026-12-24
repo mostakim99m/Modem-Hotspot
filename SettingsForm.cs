@@ -47,12 +47,12 @@ namespace ModemHotspot
             cmbMode = Combo("Hotspot type", new string[] { "Wi-Fi Direct", "Mobile Hotspot" }, cfg.Mode, x, ref y, cw);
             Note("Wi-Fi Direct also works with USB modems. Mobile Hotspot is Windows' own (up to 8 devices).", x, ref y, cw);
 
-            y = Head("Speed limit for each device", x, y + Ui.S(4));
+            y = Head("Speed limit for each device", x, y + Ui.S(10));
             cmbDown = LimitCombo("Download", cfg.DownKbps, x, ref y, cw);
             cmbUp = LimitCombo("Upload", cfg.UpKbps, x, ref y, cw);
             Note(limiterStatus, x, ref y, cw);
 
-            y = Head("Power saving", x, y + Ui.S(4));
+            y = Head("Power saving", x, y + Ui.S(10));
             string[] offs = new string[OffMinutes.Length];
             int offIdx = 0;
             for (int i = 0; i < OffMinutes.Length; i++)
@@ -60,7 +60,7 @@ namespace ModemHotspot
                 offs[i] = OffMinutes[i] == 0 ? "Never" : "After " + OffMinutes[i] + " minutes";
                 if (OffMinutes[i] == cfg.AutoOffMin) offIdx = i;
             }
-            cmbOff = Combo("Turn off when no device is connected", offs, offIdx, x, ref y, cw);
+            cmbOff = Combo("Turn off with no devices", offs, offIdx, x, ref y, cw);
 
             // ----- right column -----
             y2 = Head("Protection", x2, y2);
@@ -73,7 +73,7 @@ namespace ModemHotspot
                 maxNames[i] = MaxDevices[i] == 0 ? "No limit" : MaxDevices[i] + (MaxDevices[i] == 1 ? " device" : " devices");
                 if (MaxDevices[i] == cfg.MaxClients) maxIdx = i;
             }
-            cmbMax = Combo("Maximum devices with internet", maxNames, maxIdx, x2, ref y2, cw);
+            cmbMax = Combo("Maximum devices", maxNames, maxIdx, x2, ref y2, cw);
 
             y2 = Head("Statistics and logs", x2, y2 + Ui.S(8));
             chkUsage = Check("Count the data each device uses", cfg.CountUsage, x2, ref y2);

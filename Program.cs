@@ -12,8 +12,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Modem Hotspot")]
 [assembly: AssemblyCompany("Mostakim Alam")]
 [assembly: AssemblyCopyright("Developed by Mostakim Alam")]
-[assembly: AssemblyVersion("2.5.0.0")]
-[assembly: AssemblyFileVersion("2.5.0.0")]
+[assembly: AssemblyVersion("2.6.0.0")]
+[assembly: AssemblyFileVersion("2.6.0.0")]
 
 namespace ModemHotspot
 {
@@ -78,6 +78,7 @@ namespace ModemHotspot
                 Application.SetCompatibleTextRenderingDefault(false);
                 MainForm main = new MainForm(autostart, demo);
                 main.DemoSettings = demo && Array.IndexOf(args, "--settings") >= 0;
+                main.DemoReport = !demo ? 0 : Array.IndexOf(args, "--stats") >= 0 ? 1 : Array.IndexOf(args, "--sites") >= 0 ? 2 : 0;
                 Application.Run(main);
             }
             return 0;

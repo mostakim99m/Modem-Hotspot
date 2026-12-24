@@ -196,6 +196,13 @@ jobs:
           Start-Sleep 8
           [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $bmp.Save("dist\settings.png")
+          foreach ($r in "stats", "sites") {
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+            $app = Start-Process "$dir\ModemHotspot.exe" -ArgumentList "--demo","--$r" -PassThru
+            Start-Sleep 8
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("dist\$r.png")
+          }
           Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
           Start-Process "${dir}\Uninstall Modem Hotspot.exe" -ArgumentList "/S" -Wait
           Start-Sleep 8
