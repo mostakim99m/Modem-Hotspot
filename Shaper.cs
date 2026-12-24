@@ -28,6 +28,17 @@ namespace ModemHotspot
         public static extern bool WinDivertSend(IntPtr handle, byte[] packet, uint packetLen, out uint sendLen, byte[] addr);
 
         [DllImport("WinDivert.dll", SetLastError = true)]
+        public static extern bool WinDivertRecvEx(IntPtr handle, byte[] packet, uint packetLen, out uint recvLen, ulong flags, byte[] addr, ref uint addrLen, IntPtr overlapped);
+
+        [DllImport("WinDivert.dll", SetLastError = true)]
+        public static extern bool WinDivertSendEx(IntPtr handle, byte[] packet, uint packetLen, out uint sendLen, ulong flags, byte[] addr, uint addrLen, IntPtr overlapped);
+
+        [DllImport("WinDivert.dll", SetLastError = true)]
+        public static extern bool WinDivertSetParam(IntPtr handle, int param, ulong value);
+        public const int ParamQueueLength = 0, ParamQueueTime = 1, ParamQueueSize = 2;
+        public const int BatchMax = 255;
+
+        [DllImport("WinDivert.dll", SetLastError = true)]
         public static extern bool WinDivertShutdown(IntPtr handle, int how);
 
         [DllImport("WinDivert.dll", SetLastError = true)]
@@ -68,6 +79,12 @@ namespace ModemHotspot
                 // Higher priority than the speed limiter, so a repaired packet is what it sees.
                 handle = WinDivert.WinDivertOpen(filter, WinDivert.LayerNetwork, 1000, 0);
                 if (handle == WinDivert.Invalid) return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ").";
+                // On a line with this rule EVERY reply comes through here, so the driver's queue must never
+                // become a waiting room: its default lets a packet wait up to 2 s (the owner saw 1.8 s
+                // latency under load). Long queue in packets, but at most 200 ms of waiting.
+                WinDivert.WinDivertSetParam(handle, WinDivert.ParamQueueLength, 16384);
+                WinDivert.WinDivertSetParam(handle, WinDivert.ParamQueueSize, 32u * 1024 * 1024);
+                WinDivert.WinDivertSetParam(handle, WinDivert.ParamQueueTime, 200);
             }
             catch (DllNotFoundException) { return "WinDivert.dll was not found next to the program."; }
             catch (Exception ex) { return ex.Message; }
@@ -91,44 +108,54 @@ namespace ModemHotspot
             if (thread != null) { try { thread.Join(1000); } catch { } thread = null; }
         }
 
+        // Packets are taken and sent back in batches (up to 255 per call): one call per packet is too
+        // slow when a phone downloads at full speed, and the backlog shows up as latency.
         void Loop()
         {
             IntPtr h = handle;
-            byte[] buf = new byte[0xFFFF];
-            byte[] addr = new byte[WinDivert.AddrSize];
+            byte[] buf = new byte[WinDivert.BatchMax * 1600 + 0x10000];
+            byte[] addr = new byte[WinDivert.BatchMax * WinDivert.AddrSize];
             uint len, sent;
             while (running)
             {
-                if (!WinDivert.WinDivertRecv(h, buf, (uint)buf.Length, out len, addr))
+                uint addrLen = (uint)addr.Length;
+                if (!WinDivert.WinDivertRecvEx(h, buf, (uint)buf.Length, out len, 0, addr, ref addrLen, IntPtr.Zero))
                 {
                     if (!running) break;
                     continue;
                 }
-                int ihl = (buf[0] & 15) * 4;
-                if (len >= 20 && (buf[0] >> 4) == 4 && ihl >= 20 && ihl <= len && buf[8] <= 1)
+                int off = 0;
+                while (off + 20 <= len)
                 {
-                    int oldTtl = buf[8];
-                    buf[8] = NewTtl;
-                    SetHeaderChecksum(buf, ihl);
-                    if (Interlocked.Increment(ref repaired) == 1 && FirstRepair != null)
+                    int total = (buf[off + 2] << 8) | buf[off + 3];
+                    int ihl = (buf[off] & 15) * 4;
+                    if ((buf[off] >> 4) != 4 || total < 20 || off + total > len || ihl < 20 || ihl > total) break;
+                    if (buf[off + 8] <= 1)
                     {
-                        string src = buf[12] + "." + buf[13] + "." + buf[14] + "." + buf[15];
-                        string dst = buf[16] + "." + buf[17] + "." + buf[18] + "." + buf[19];
-                        try { FirstRepair("TTL repair: reply from " + src + " to " + dst + " came with TTL " + oldTtl + ", set to " + NewTtl); } catch { }
+                        int oldTtl = buf[off + 8];
+                        buf[off + 8] = NewTtl;
+                        SetHeaderChecksum(buf, off, ihl);
+                        if (Interlocked.Increment(ref repaired) == 1 && FirstRepair != null)
+                        {
+                            string src = buf[off + 12] + "." + buf[off + 13] + "." + buf[off + 14] + "." + buf[off + 15];
+                            string dst = buf[off + 16] + "." + buf[off + 17] + "." + buf[off + 18] + "." + buf[off + 19];
+                            try { FirstRepair("TTL repair: reply from " + src + " to " + dst + " came with TTL " + oldTtl + ", set to " + NewTtl); } catch { }
+                        }
                     }
+                    off += total;
                 }
-                WinDivert.WinDivertSend(h, buf, len, out sent, addr);
+                WinDivert.WinDivertSendEx(h, buf, len, out sent, 0, addr, addrLen, IntPtr.Zero);
             }
         }
 
-        static void SetHeaderChecksum(byte[] b, int ihl)
+        static void SetHeaderChecksum(byte[] b, int o, int ihl)
         {
-            b[10] = 0; b[11] = 0;
+            b[o + 10] = 0; b[o + 11] = 0;
             uint sum = 0;
-            for (int i = 0; i < ihl; i += 2) sum += (uint)((b[i] << 8) | b[i + 1]);
+            for (int i = 0; i < ihl; i += 2) sum += (uint)((b[o + i] << 8) | b[o + i + 1]);
             while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
             ushort c = (ushort)~sum;
-            b[10] = (byte)(c >> 8); b[11] = (byte)c;
+            b[o + 10] = (byte)(c >> 8); b[o + 11] = (byte)c;
         }
     }
 
@@ -222,6 +249,9 @@ namespace ModemHotspot
             {
                 IntPtr h = WinDivert.WinDivertOpen(net, WinDivert.LayerNetwork, 0, 0);
                 if (h == WinDivert.Invalid) return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ").";
+                // Same as TtlRepair: no long waits in the driver's own queue (default 2 s).
+                WinDivert.WinDivertSetParam(h, WinDivert.ParamQueueLength, 16384);
+                WinDivert.WinDivertSetParam(h, WinDivert.ParamQueueTime, 200);
                 handles.Add(h);
             }
             catch (DllNotFoundException) { Stop(); return "WinDivert.dll was not found next to the program."; }
