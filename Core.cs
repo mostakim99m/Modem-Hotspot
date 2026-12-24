@@ -441,7 +441,32 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             }
             Log("Started.");
             Running = true;
+            StartTtlRepair(modem);
             return null;
+        }
+
+        // ---------- replies with TTL 1 (see TtlRepair in Shaper.cs) ----------
+        public readonly TtlRepair TtlFix = new TtlRepair();
+
+        void StartTtlRepair(string modem)
+        {
+            try
+            {
+                NetworkInterface wan = null;
+                foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+                    if (n.Name == modem) { wan = n; break; }
+                IPAddress wanIp = wan == null ? null : GetIPv4(wan);
+                NetworkInterface lan = FindHotspotAdapter();
+                IPAddress lanIp = lan == null ? null : GetIPv4(lan);
+                if (wanIp == null || lanIp == null) { Log("TTL repair: not started (addresses not found)"); return; }
+                int idx = wan.GetIPProperties().GetIPv4Properties().Index;
+                byte[] b = lanIp.GetAddressBytes();
+                string pre = b[0] + "." + b[1] + "." + b[2] + ".";
+                TtlFix.FirstRepair = delegate(string line) { Log(line); };
+                string err = TtlFix.Start(idx, wanIp.ToString(), pre + "1", pre + "254");
+                Log(err == null ? "TTL repair: watching " + modem + " (only replies with TTL 0 or 1)" : "TTL repair: failed - " + err);
+            }
+            catch (Exception ex) { Log("TTL repair: failed - " + ex.Message); }
         }
 
         void KillSvc()
@@ -457,6 +482,12 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
 
         public void Stop()
         {
+            if (TtlFix.Running)
+            {
+                long n = TtlFix.Repaired;
+                TtlFix.Stop();
+                Log("TTL repair: " + n + " replies repaired this session.");
+            }
             Shaper.Stop();
             KillSvc();
             ResetSharing();

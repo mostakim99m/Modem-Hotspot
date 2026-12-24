@@ -8,6 +8,7 @@ Share your USB modem, mobile broadband or LAN internet as a WiFi hotspot — wit
 
 - One-tap power button; WiFi name, password and internet source right on the main screen.
 - Works with USB modems and mobile broadband (where Windows' own Mobile Hotspot often refuses), LAN and WiFi.
+- Works on lines that only allow the PC itself (replies sent with TTL 1), where Windows' Mobile Hotspot shows "No internet".
 - Connected devices with live download/upload speed and data used.
 - **Speed limit per device** — one default for all, or a different limit for any device (download and upload).
 - **Block** a device's internet without kicking it off the WiFi; rename devices.

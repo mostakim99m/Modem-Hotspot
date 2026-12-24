@@ -36,6 +36,102 @@ namespace ModemHotspot
         public static readonly IntPtr Invalid = new IntPtr(-1);
     }
 
+    // Replies that arrive with TTL 1 (or 0), repaired before Windows forwards them to a hotspot device.
+    //
+    // Some routers and ISPs send everything to the PC with TTL 1 so that only the PC itself can use the
+    // line (an "anti-sharing" rule; the owner's Ethernet line does this, the USB modem line does not).
+    // Internet Connection Sharing has to lower the TTL by one to pass a reply on to a device; at 1 it
+    // becomes 0 and Windows drops the packet ("Hop limit exceeded") and answers with ICMP Time Exceeded,
+    // so devices show "No internet". Windows' own Mobile Hotspot fails the same way.
+    //
+    // Only such packets are taken: IPv4, coming in on the internet adapter, TTL 0 or 1, addressed to this
+    // PC's address there or to a hotspot device. The kernel filter passes everything else straight on, so
+    // no other packet is touched and a line without this rule costs nothing.
+    class TtlRepair
+    {
+        public const int NewTtl = 64;
+        IntPtr handle = WinDivert.Invalid;
+        Thread thread;
+        volatile bool running;
+        long repaired;
+        public bool Running { get { return running; } }
+        public long Repaired { get { return Interlocked.Read(ref repaired); } }
+        public Action<string> FirstRepair;   // told once, with the first repaired packet
+
+        public string Start(int ifIdx, string wanIp, string lanFirst, string lanLast)
+        {
+            Stop();
+            string filter = "inbound and ip and ifIdx == " + ifIdx + " and ip.TTL <= 1 and (ip.DstAddr == " + wanIp +
+                " or (ip.DstAddr >= " + lanFirst + " and ip.DstAddr <= " + lanLast + "))";
+            try
+            {
+                // Higher priority than the speed limiter, so a repaired packet is what it sees.
+                handle = WinDivert.WinDivertOpen(filter, WinDivert.LayerNetwork, 1000, 0);
+                if (handle == WinDivert.Invalid) return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ").";
+            }
+            catch (DllNotFoundException) { return "WinDivert.dll was not found next to the program."; }
+            catch (Exception ex) { return ex.Message; }
+            running = true;
+            Interlocked.Exchange(ref repaired, 0);
+            thread = new Thread(Loop);
+            thread.IsBackground = true; thread.Priority = ThreadPriority.AboveNormal; thread.Name = "ttl-repair";
+            thread.Start();
+            return null;
+        }
+
+        public void Stop()
+        {
+            running = false;
+            IntPtr h = handle;
+            handle = WinDivert.Invalid;
+            if (h != WinDivert.Invalid)
+            {
+                try { WinDivert.WinDivertShutdown(h, 3); WinDivert.WinDivertClose(h); } catch { }
+            }
+            if (thread != null) { try { thread.Join(1000); } catch { } thread = null; }
+        }
+
+        void Loop()
+        {
+            IntPtr h = handle;
+            byte[] buf = new byte[0xFFFF];
+            byte[] addr = new byte[WinDivert.AddrSize];
+            uint len, sent;
+            while (running)
+            {
+                if (!WinDivert.WinDivertRecv(h, buf, (uint)buf.Length, out len, addr))
+                {
+                    if (!running) break;
+                    continue;
+                }
+                int ihl = (buf[0] & 15) * 4;
+                if (len >= 20 && (buf[0] >> 4) == 4 && ihl >= 20 && ihl <= len && buf[8] <= 1)
+                {
+                    int oldTtl = buf[8];
+                    buf[8] = NewTtl;
+                    SetHeaderChecksum(buf, ihl);
+                    if (Interlocked.Increment(ref repaired) == 1 && FirstRepair != null)
+                    {
+                        string src = buf[12] + "." + buf[13] + "." + buf[14] + "." + buf[15];
+                        string dst = buf[16] + "." + buf[17] + "." + buf[18] + "." + buf[19];
+                        try { FirstRepair("TTL repair: reply from " + src + " to " + dst + " came with TTL " + oldTtl + ", set to " + NewTtl); } catch { }
+                    }
+                }
+                WinDivert.WinDivertSend(h, buf, len, out sent, addr);
+            }
+        }
+
+        static void SetHeaderChecksum(byte[] b, int ihl)
+        {
+            b[10] = 0; b[11] = 0;
+            uint sum = 0;
+            for (int i = 0; i < ihl; i += 2) sum += (uint)((b[i] << 8) | b[i + 1]);
+            while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+            ushort c = (ushort)~sum;
+            b[10] = (byte)(c >> 8); b[11] = (byte)c;
+        }
+    }
+
     // Speed and usage of one device, as the UI reads them.
     class DeviceStats
     {
