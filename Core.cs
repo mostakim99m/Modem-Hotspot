@@ -156,6 +156,10 @@ namespace ModemHotspot
 
         // Starts a Wi-Fi Direct legacy access point (same technique MyPublicWiFi uses),
         // shares the chosen modem connection to it (ICS) and stays alive while the hotspot runs.
+        // Like MyPublicWiFi's ICS mode it also: turns DHCP back on for the Wi-Fi Direct adapters before
+        // sharing (a static address left from an earlier session breaks ICS), and keeps watching the
+        // hotspot adapter: if it loses its ICS address (192.168.137.1) the address is put back with netsh,
+        // and if Windows moves the hotspot to another Wi-Fi Direct adapter, sharing moves with it.
         const string ServiceScript = @"
 param([string]$Ssid,[string]$Pass,[string]$Pub)
 $ErrorActionPreference='Stop'
@@ -166,7 +170,14 @@ try {
   $null=[Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]
   function Wfd { @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual*' }) }
   $before=@{}
-  foreach($a in Wfd){ $before[[string]$a.InterfaceGuid]=[string]$a.Status; Write-Output ('LOG before: ' + $a.Name + ' | ' + $a.InterfaceDescription + ' | ' + $a.Status) }
+  foreach($a in Wfd){
+    $before[[string]$a.InterfaceGuid]=[string]$a.Status; Write-Output ('LOG before: ' + $a.Name + ' | ' + $a.InterfaceDescription + ' | ' + $a.Status)
+    if($a.Status -eq 'Disabled'){ try { Enable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop; Write-Output ('LOG enabled adapter: ' + $a.Name) } catch {} }
+    try {
+      $ipi = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction Stop
+      if($ipi.Dhcp -ne 'Enabled'){ Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -Dhcp Enabled -ErrorAction Stop; Write-Output ('LOG DHCP turned back on: ' + $a.Name) }
+    } catch {}
+  }
   $p = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
   $p.Advertisement.IsAutonomousGroupOwnerEnabled = $true
   $p.Advertisement.LegacySettings.IsEnabled = $true
@@ -209,20 +220,74 @@ try {
   $m.INetSharingConfigurationForINetConnection.Invoke($pc.C).EnableSharing(0)
   $m.INetSharingConfigurationForINetConnection.Invoke($qc.C).EnableSharing(1)
   Write-Output ('LOG sharing: ' + $Pub + ' -> ' + $priv)
+
+  # The address ICS gives the hotspot side (normally 192.168.137.1/24).
+  $scope = '192.168.137.1'; $mask = '255.255.255.0'
+  try {
+    $par = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters' -ErrorAction Stop
+    if($par.ScopeAddress){ $scope = [string]$par.ScopeAddress }
+  } catch {}
+  function HotspotIp($alias){ (Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress }
+  function EnsureIp($alias){
+    if(HotspotIp $alias){ return $false }
+    $idx = (Get-NetAdapter -Name $alias -IncludeHidden -ErrorAction SilentlyContinue).ifIndex
+    if(-not $idx){ return $false }
+    netsh interface ipv4 add address $idx addr=$scope mask=$mask | Out-Null
+    return $true
+  }
   $ip=$null
   for($i=0;$i -lt 10 -and -not $ip;$i++){
-    $ip = (Get-NetIPAddress -InterfaceAlias $priv -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
+    $ip = HotspotIp $priv
     if(-not $ip){ Start-Sleep -Milliseconds 500 }
   }
-  Write-Output ('LOG hotspot address: ' + $ip)
+  if(-not $ip){
+    if(EnsureIp $priv){ Start-Sleep -Seconds 1; $ip = HotspotIp $priv; Write-Output ('LOG hotspot address was missing, added ' + $scope + ' -> now ' + $ip) }
+  }
+  Write-Output ('LOG hotspot address: ' + $ip + ' (ICS scope ' + $scope + ')')
   $cfg = Get-NetIPConfiguration -InterfaceAlias $Pub -ErrorAction SilentlyContinue
   if($cfg){ Write-Output ('LOG internet adapter: ' + $Pub + ' | ' + $cfg.InterfaceDescription + ' | IPv4 ' + (($cfg.IPv4Address | ForEach-Object { $_.IPAddress }) -join ',') + ' | gateway ' + (($cfg.IPv4DefaultGateway | ForEach-Object { $_.NextHop }) -join ',') + ' | DNS ' + (($cfg.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses }) -join ',')) }
   $def = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1
   if($def){ Write-Output ('LOG default route via: ' + $def.InterfaceAlias + ' (' + $def.NextHop + ')') }
   $svcState = (Get-Service SharedAccess -ErrorAction SilentlyContinue).Status
   Write-Output ('LOG ICS service: ' + $svcState)
+  # Name lookups through the hotspot address are what phones use (ICS DNS proxy).
+  if($ip){
+    try { $r = Resolve-DnsName -Name 'www.msftconnecttest.com' -Server $ip -DnsOnly -QuickTimeout -ErrorAction Stop | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1; Write-Output ('LOG DNS through hotspot (' + $ip + '): OK ' + $r.IPAddress) }
+    catch { Write-Output ('LOG DNS through hotspot (' + $ip + '): FAILED ' + $_.Exception.Message) }
+  }
   Write-Output 'READY'
-  while($true){ Start-Sleep -Seconds 1 }
+
+  # Watch the hotspot while it runs (log only what changes).
+  $clients=@{}; $tick=0
+  while($true){
+    Start-Sleep -Seconds 3; $tick++
+    $t = (Get-Date).ToString('HH:mm:ss')
+    $pa = Get-NetAdapter -Name $priv -IncludeHidden -ErrorAction SilentlyContinue
+    if(-not $pa -or $pa.Status -ne 'Up'){
+      $moved = @(Wfd | Where-Object { $_.Status -eq 'Up' -and $_.Name -ne $priv }) | Select-Object -First 1
+      if($moved){
+        Write-Output ('LOG ' + $t + ' hotspot moved: ' + $priv + ' -> ' + $moved.Name + '; sharing again')
+        try {
+          foreach($x in @(All)){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($x.C); if($g.SharingEnabled){ $g.DisableSharing() } }
+          $priv = $moved.Name
+          $pc = @(All) | Where-Object { $_.N -eq $Pub } | Select-Object -First 1
+          $qc = @(All) | Where-Object { $_.N -eq $priv } | Select-Object -First 1
+          if($pc -and $qc){
+            $m.INetSharingConfigurationForINetConnection.Invoke($pc.C).EnableSharing(0)
+            $m.INetSharingConfigurationForINetConnection.Invoke($qc.C).EnableSharing(1)
+          }
+        } catch { Write-Output ('LOG ' + $t + ' sharing again failed: ' + $_.Exception.Message) }
+      }
+      continue
+    }
+    if(EnsureIp $priv){ Write-Output ('LOG ' + $t + ' hotspot address was lost, put back ' + $scope) }
+    if($tick % 2 -eq 0){
+      $now=@{}
+      foreach($n in @(Get-NetNeighbor -InterfaceAlias $priv -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Unreachable' -and $_.State -ne 'Permanent' -and $_.IPAddress -notlike '*.255' })){ $now[$n.IPAddress]=$n.LinkLayerAddress }
+      foreach($k in $now.Keys){ if(-not $clients.ContainsKey($k)){ Write-Output ('LOG ' + $t + ' device: ' + $k + ' (' + $now[$k] + ')') } }
+      $clients=$now
+    }
+  }
 } catch {
   Write-Output ('ERR ' + $_.Exception.Message)
   exit 1
@@ -350,6 +415,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                     if (e.Data.StartsWith("LOG ")) log.Add(e.Data.Substring(4));
                     else if (e.Data.StartsWith("READY") || e.Data.StartsWith("ERR")) svcMsg = e.Data;
                 }
+                if (Running && e.Data.StartsWith("LOG ")) WriteLog();   // watcher lines while the hotspot runs
             };
             try { svc.Start(); svc.BeginOutputReadLine(); }
             catch (Exception ex) { svc = null; return ex.Message; }
