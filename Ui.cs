@@ -220,6 +220,7 @@ namespace ModemHotspot
         public void SetBusy(bool b)
         {
             Busy = b;
+            hover = -1; Cursor = Cursors.Default;   // the hand of the power button must not stay on while busy
             if (b) anim.Start(); else anim.Stop();
             Invalidate();
         }
@@ -305,7 +306,7 @@ namespace ModemHotspot
             if (h != hover) { hover = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
         }
 
-        protected override void OnMouseLeave(EventArgs e) { hover = -1; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { hover = -1; Cursor = Cursors.Default; Invalidate(); }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {

@@ -42,6 +42,12 @@ namespace ModemHotspot
         public int DownKbps = 0;              // default limit per device, 0 = none
         public int UpKbps = 0;
         public int AutoOffMin = 0;            // turn off after this many idle minutes, 0 = never
+        public int Mode = 0;                  // 0 = Wi-Fi Direct, 1 = Windows Mobile Hotspot
+        public bool AdBlock = false;
+        public bool BlockSocial = false;
+        public int MaxClients = 0;            // 0 = no limit
+        public bool LogSites = false;         // sites visited (names looked up) per device
+        public bool CountUsage = true;        // data per device per day, for the statistics
         public Dictionary<string, DeviceRule> Devices = new Dictionary<string, DeviceRule>(StringComparer.OrdinalIgnoreCase);
 
         static string FilePath
@@ -83,6 +89,12 @@ namespace ModemHotspot
                         case "DownKbps": s.DownKbps = Math.Max(0, Int(v, 0)); break;
                         case "UpKbps": s.UpKbps = Math.Max(0, Int(v, 0)); break;
                         case "AutoOffMin": s.AutoOffMin = Math.Max(0, Int(v, 0)); break;
+                        case "Mode": s.Mode = Int(v, 0) == 1 ? 1 : 0; break;
+                        case "AdBlock": s.AdBlock = v == "1"; break;
+                        case "BlockSocial": s.BlockSocial = v == "1"; break;
+                        case "MaxClients": s.MaxClients = Math.Max(0, Math.Min(100, Int(v, 0))); break;
+                        case "LogSites": s.LogSites = v == "1"; break;
+                        case "CountUsage": s.CountUsage = v == "1"; break;
                         case "Device":
                             {
                                 // mac|down|up|blocked|name
@@ -118,6 +130,12 @@ namespace ModemHotspot
                 l.Add("DownKbps=" + DownKbps);
                 l.Add("UpKbps=" + UpKbps);
                 l.Add("AutoOffMin=" + AutoOffMin);
+                l.Add("Mode=" + Mode);
+                l.Add("AdBlock=" + (AdBlock ? "1" : "0"));
+                l.Add("BlockSocial=" + (BlockSocial ? "1" : "0"));
+                l.Add("MaxClients=" + MaxClients);
+                l.Add("LogSites=" + (LogSites ? "1" : "0"));
+                l.Add("CountUsage=" + (CountUsage ? "1" : "0"));
                 foreach (KeyValuePair<string, DeviceRule> kv in Devices)
                 {
                     DeviceRule r = kv.Value;
@@ -161,9 +179,10 @@ namespace ModemHotspot
         // hotspot adapter: if it loses its ICS address (192.168.137.1) the address is put back with netsh,
         // and if Windows moves the hotspot to another Wi-Fi Direct adapter, sharing moves with it.
         const string ServiceScript = @"
-param([string]$Ssid,[string]$Pass,[string]$Pub)
+param([string]$Ssid,[string]$Pass,[string]$Pub,[string]$Mode)
 $ErrorActionPreference='Stop'
-$p=$null
+$p=$null; $tm=$null
+$mobile = ($Mode -eq 'mobile')
 try {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
   $null=[Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]
@@ -178,6 +197,29 @@ try {
       if($ipi.Dhcp -ne 'Enabled'){ Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -Dhcp Enabled -ErrorAction Stop; Write-Output ('LOG DHCP turned back on: ' + $a.Name) }
     } catch {}
   }
+  if($mobile){
+    # Windows' own Mobile Hotspot (Settings > Network > Mobile hotspot), shared from the chosen connection.
+    $null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+    $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    $asAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and -not $_.IsGenericMethod })[0]
+    function Await($op, $type){ $t = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); $t.Wait(-1) | Out-Null; $t.Result }
+    function AwaitAction($op){ $t = $asAction.Invoke($null, @($op)); $t.Wait(-1) | Out-Null }
+    $guid = [string](Get-NetAdapter -Name $Pub -ErrorAction Stop).InterfaceGuid
+    $prof = $null
+    foreach($cp in [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()){
+      try { if($cp.NetworkAdapter -and ('{' + $cp.NetworkAdapter.NetworkAdapterId.ToString() + '}') -eq $guid){ $prof = $cp; break } } catch {}
+    }
+    if(-not $prof){ throw ('No Windows connection profile for ' + $Pub + '. Is it connected?') }
+    $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($prof)
+    if([string]$tm.TetheringOperationalState -eq 'On'){ $null = Await ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) }
+    $ap = New-Object Windows.Networking.NetworkOperators.NetworkOperatorTetheringAccessPointConfiguration
+    $ap.Ssid = $Ssid; $ap.Passphrase = $Pass
+    AwaitAction ($tm.ConfigureAccessPointAsync($ap))
+    $res = Await ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+    Write-Output ('LOG mobile hotspot: ' + $res.Status + ' ' + $res.AdditionalErrorMessage + ' (max devices ' + $tm.MaxClientCount + ')')
+    if([string]$res.Status -ne 'Success'){ $tm=$null; throw ('Mobile Hotspot could not start: ' + $res.Status + ' ' + $res.AdditionalErrorMessage + '. Try the Wi-Fi Direct type in Settings.') }
+  } else {
   $p = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
   $p.Advertisement.IsAutonomousGroupOwnerEnabled = $true
   $p.Advertisement.LegacySettings.IsEnabled = $true
@@ -193,6 +235,7 @@ try {
     if([int]$p.Status -eq 3){ break }
   }
   if(-not $ok){ throw ('Wi-Fi Direct hotspot could not start (status ' + $p.Status + '). Make sure WiFi is turned ON.') }
+  }
 
   # The adapter of THIS access point: the Wi-Fi Direct adapter that appeared or came up after Start().
   # (Windows keeps several; sharing the wrong one gives devices an address but no internet.)
@@ -212,6 +255,7 @@ try {
   regsvr32 /s hnetcfg.dll
   $m = New-Object -ComObject HNetCfg.HNetShare
   function All { foreach($c2 in $m.EnumEveryConnection){ [pscustomobject]@{N=$m.NetConnectionProps.Invoke($c2).Name;C=$c2} } }
+  if(-not $mobile){
   foreach($x in @(All)){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($x.C); if($g.SharingEnabled){ Write-Output ('LOG was shared before: ' + $x.N + ' (type ' + $g.SharingConnectionType + ')'); $g.DisableSharing()} }
   $pc = @(All) | Where-Object { $_.N -eq $Pub } | Select-Object -First 1
   $qc = @(All) | Where-Object { $_.N -eq $priv } | Select-Object -First 1
@@ -220,6 +264,7 @@ try {
   $m.INetSharingConfigurationForINetConnection.Invoke($pc.C).EnableSharing(0)
   $m.INetSharingConfigurationForINetConnection.Invoke($qc.C).EnableSharing(1)
   Write-Output ('LOG sharing: ' + $Pub + ' -> ' + $priv)
+  }
 
   # The address ICS gives the hotspot side (normally 192.168.137.1/24).
   $scope = '192.168.137.1'; $mask = '255.255.255.0'
@@ -240,7 +285,7 @@ try {
     $ip = HotspotIp $priv
     if(-not $ip){ Start-Sleep -Milliseconds 500 }
   }
-  if(-not $ip){
+  if(-not $ip -and -not $mobile){
     if(EnsureIp $priv){ Start-Sleep -Seconds 1; $ip = HotspotIp $priv; Write-Output ('LOG hotspot address was missing, added ' + $scope + ' -> now ' + $ip) }
   }
   Write-Output ('LOG hotspot address: ' + $ip + ' (ICS scope ' + $scope + ')')
@@ -263,7 +308,7 @@ try {
     Start-Sleep -Seconds 3; $tick++
     $t = (Get-Date).ToString('HH:mm:ss')
     $pa = Get-NetAdapter -Name $priv -IncludeHidden -ErrorAction SilentlyContinue
-    if(-not $pa -or $pa.Status -ne 'Up'){
+    if(-not $mobile -and (-not $pa -or $pa.Status -ne 'Up')){
       $moved = @(Wfd | Where-Object { $_.Status -eq 'Up' -and $_.Name -ne $priv }) | Select-Object -First 1
       if($moved){
         Write-Output ('LOG ' + $t + ' hotspot moved: ' + $priv + ' -> ' + $moved.Name + '; sharing again')
@@ -280,7 +325,7 @@ try {
       }
       continue
     }
-    if(EnsureIp $priv){ Write-Output ('LOG ' + $t + ' hotspot address was lost, put back ' + $scope) }
+    if(-not $mobile -and (EnsureIp $priv)){ Write-Output ('LOG ' + $t + ' hotspot address was lost, put back ' + $scope) }
     if($tick % 2 -eq 0){
       $now=@{}
       foreach($n in @(Get-NetNeighbor -InterfaceAlias $priv -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Unreachable' -and $_.State -ne 'Permanent' -and $_.IPAddress -notlike '*.255' })){ $now[$n.IPAddress]=$n.LinkLayerAddress }
@@ -293,6 +338,7 @@ try {
   exit 1
 } finally {
   if($p -ne $null){ try { $p.Stop() } catch {} }
+  if($tm -ne $null){ try { $t2 = $asTask.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]).Invoke($null, @($tm.StopTetheringAsync())); $t2.Wait(10000) | Out-Null } catch {} }
 }
 ";
 
@@ -392,21 +438,21 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             try { lock (lk) { File.WriteAllLines(LogPath, log.ToArray()); } } catch { }
         }
 
-        public string Start(string ssid, string pass, string modem, Action pump)
+        public string Start(string ssid, string pass, string modem, bool mobile, Action pump)
         {
             lock (lk)
             {
                 svcMsg = null;
                 log.Clear();
                 log.Add("Modem Hotspot " + AppInfo.Version + "  -  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-                log.Add("Windows " + Environment.OSVersion.Version + "  -  internet from: " + modem);
+                log.Add("Windows " + Environment.OSVersion.Version + "  -  internet from: " + modem + "  -  " + (mobile ? "Mobile Hotspot" : "Wi-Fi Direct"));
             }
             string path = Path.Combine(Path.GetTempPath(), "mh_svc.ps1");
             try { File.WriteAllText(path, ServiceScript, new UTF8Encoding(true)); }
             catch (Exception ex) { return ex.Message; }
 
             svc = new Process();
-            svc.StartInfo = PsInfo(path, "-Ssid \"" + ssid.Replace("\"", "") + "\" -Pass \"" + pass.Replace("\"", "") + "\" -Pub \"" + modem + "\"");
+            svc.StartInfo = PsInfo(path, "-Ssid \"" + ssid.Replace("\"", "") + "\" -Pass \"" + pass.Replace("\"", "") + "\" -Pub \"" + modem + "\" -Mode " + (mobile ? "mobile" : "direct"));
             svc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
             {
                 if (e.Data == null) return;
@@ -443,6 +489,27 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             Running = true;
             StartTtlRepair(modem);
             return null;
+        }
+
+        // ---------- ad blocker, social block, sites log (see DnsGuard in Guard.cs) ----------
+        public readonly DnsGuard Guard = new DnsGuard();
+        public string GuardError;
+
+        // Starts, reconfigures or stops the guard. Returns null when it is as asked.
+        public string SetGuard(bool on, HashSet<string> ads, HashSet<string> social, bool logSites, SiteLog sites)
+        {
+            Guard.Configure(ads, social, logSites);
+            Guard.Sites = sites;
+            if (!on) { if (Guard.Running) Guard.Stop(); GuardError = null; return null; }
+            if (Guard.Running) return null;
+            NetworkInterface ni = FindHotspotAdapter();
+            IPAddress ip = ni == null ? null : GetIPv4(ni);
+            if (ip == null) { GuardError = "Hotspot network address not found."; return GuardError; }
+            byte[] b = ip.GetAddressBytes();
+            string pre = b[0] + "." + b[1] + "." + b[2] + ".";
+            GuardError = Guard.Start(pre + "1", pre + "254", ip.ToString());
+            Log(GuardError == null ? "Site guard: on" : "Site guard: failed - " + GuardError);
+            return GuardError;
         }
 
         // ---------- replies with TTL 1 (see TtlRepair in Shaper.cs) ----------
@@ -488,6 +555,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                 TtlFix.Stop();
                 Log("TTL repair: " + n + " replies repaired this session.");
             }
+            if (Guard.Running) { Log("Site guard: " + Guard.Blocked + " lookups blocked this session."); Guard.Stop(); }
             Shaper.Stop();
             KillSvc();
             ResetSharing();

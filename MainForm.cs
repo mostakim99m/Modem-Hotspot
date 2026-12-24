@@ -38,6 +38,20 @@ namespace ModemHotspot
         DateTime lastActive = DateTime.Now;
         long lastBytes;
 
+        // statistics, sites log, maximum devices, ad list
+        readonly UsageStore usage = new UsageStore();
+        readonly SiteLog sites = new SiteLog();
+        readonly Dictionary<string, long[]> lastSnap = new Dictionary<string, long[]>();   // ip -> {down, up} already counted
+        volatile Dictionary<string, string> ipToMac = new Dictionary<string, string>();
+        readonly List<string> admitted = new List<string>();                              // MACs let in (maximum devices)
+        readonly HashSet<string> overLimit = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> overNotified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, DateTime> lastSeen = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        static readonly HashSet<string> socialSet = Blocklists.Set(Blocklists.Social);
+        HashSet<string> adsSet;
+        bool adsLoading;
+        int saveTick;
+
         const int RowH = 46;
         public bool DemoSettings;   // README picture of the settings window
 
@@ -46,6 +60,7 @@ namespace ModemHotspot
             this.autostart = autostart;
             this.demo = demo;
             cfg = Settings.Load();
+            sites.MacOf = delegate(string ip) { string m; return ipToMac.TryGetValue(ip, out m) ? m : ""; };
             ApplyPalette();
 
             using (Graphics g = CreateGraphics()) Ui.K = g.DpiX / 96f;
@@ -285,7 +300,8 @@ namespace ModemHotspot
             header.On = run;
             txtSsid.Enabled = txtPass.Enabled = btnSource.Enabled = !run && !busy;
             btnSource.Text = cfg.Modem.Length > 0 ? cfg.Modem : "Choose...";
-            btnLimit.Text = cfg.DownKbps > 0 || cfg.UpKbps > 0
+            btnLimit.Text = cfg.DownKbps > 0 && cfg.DownKbps == cfg.UpKbps ? "\u2193\u2191 " + Ui.Limit(cfg.DownKbps)
+                : cfg.DownKbps > 0 || cfg.UpKbps > 0
                 ? (cfg.DownKbps > 0 ? "\u2193 " + Ui.Limit(cfg.DownKbps) : "") + (cfg.UpKbps > 0 ? "  \u2191 " + Ui.Limit(cfg.UpKbps) : "")
                 : "No limit";
             miToggle.Text = run ? "Turn off hotspot" : "Turn on hotspot";
@@ -364,7 +380,8 @@ namespace ModemHotspot
         }
 
         // ---------- speed limits ----------
-        ContextMenuStrip LimitMenu(int current, bool withDefault, Action<int> pick)
+        // which: 0 = download and upload, 1 = download, 2 = upload (only changes the wording)
+        ContextMenuStrip LimitMenu(int current, bool withDefault, int which, Action<int> pick)
         {
             // values: -1 = default, 0 = none, else kbps; -2 = custom
             ContextMenuStrip m = new ContextMenuStrip();
@@ -387,7 +404,8 @@ namespace ModemHotspot
             ToolStripMenuItem custom = new ToolStripMenuItem("Custom...");
             custom.Click += delegate
             {
-                string s = PromptForm.Ask(this, "Speed limit", "Download limit in Mbps (for example 1.5):",
+                string s = PromptForm.Ask(this, "Speed limit",
+                    (which == 1 ? "Download limit" : which == 2 ? "Upload limit" : "Download and upload limit") + " in Mbps (for example 1.5):",
                     current > 0 ? (current / 1000.0).ToString("0.###") : "");
                 double mb;
                 if (s != null && double.TryParse(s.Replace(',', '.'), System.Globalization.NumberStyles.Float,
@@ -399,27 +417,28 @@ namespace ModemHotspot
             return m;
         }
 
+        // The home menu sets the same limit for download and upload; different ones are set in Settings.
         void DefaultLimitMenu()
         {
-            ContextMenuStrip m = LimitMenu(cfg.DownKbps, false, delegate(int v)
+            ContextMenuStrip m = LimitMenu(cfg.DownKbps == cfg.UpKbps ? cfg.DownKbps : -3, false, 0, delegate(int v)
             {
-                cfg.DownKbps = v; cfg.Save(); PushRules(); RefreshState();
+                cfg.DownKbps = v; cfg.UpKbps = v; cfg.Save(); PushRules(); RefreshState();
             });
             m.Items.Add(new ToolStripSeparator());
-            ToolStripMenuItem more = new ToolStripMenuItem("Upload limit and more...");
+            ToolStripMenuItem more = new ToolStripMenuItem("Different download and upload limits...");
             more.Click += delegate { OpenSettings(); };
             m.Items.Add(more);
             Ui.ThemeMenu(m);
             m.Show(btnLimit, new Point(btnLimit.Width - m.PreferredSize.Width, btnLimit.Height));
         }
 
+        // The chip next to a device sets download and upload together.
         ContextMenuStrip DeviceLimitMenu(DevView d)
         {
             DeviceRule r = cfg.Rule(d.Mac);
-            return LimitMenu(r.DownKbps, true, delegate(int v)
+            return LimitMenu(r.DownKbps == r.UpKbps ? r.DownKbps : -3, true, 0, delegate(int v)
             {
-                r.DownKbps = v;
-                if (v == -1) r.UpKbps = -1;
+                r.DownKbps = v; r.UpKbps = v;
                 cfg.Save(); PushRules(); FillList();
             });
         }
@@ -432,11 +451,11 @@ namespace ModemHotspot
             m.Items.Add(title);
             m.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem limit = new ToolStripMenuItem("Download limit");
-            ContextMenuStrip lm = DeviceLimitMenu(d);
+            ContextMenuStrip lm = LimitMenu(r.DownKbps, true, 1, delegate(int v) { r.DownKbps = v; cfg.Save(); PushRules(); FillList(); });
             while (lm.Items.Count > 0) limit.DropDownItems.Add(lm.Items[0]);
             m.Items.Add(limit);
             ToolStripMenuItem upl = new ToolStripMenuItem("Upload limit");
-            ContextMenuStrip um = LimitMenu(r.UpKbps, true, delegate(int v) { r.UpKbps = v; cfg.Save(); PushRules(); FillList(); });
+            ContextMenuStrip um = LimitMenu(r.UpKbps, true, 2, delegate(int v) { r.UpKbps = v; cfg.Save(); PushRules(); FillList(); });
             while (um.Items.Count > 0) upl.DropDownItems.Add(um.Items[0]);
             m.Items.Add(upl);
             ToolStripMenuItem block = new ToolStripMenuItem(r.Blocked ? "Unblock" : "Block internet");
@@ -474,6 +493,7 @@ namespace ModemHotspot
         // works exactly like plain Internet Connection Sharing.
         bool NeedShaper()
         {
+            if (cfg.CountUsage || overLimit.Count > 0) return true;   // data per device, devices over the maximum
             if (cfg.DownKbps > 0 || cfg.UpKbps > 0) return true;
             foreach (DeviceRule r in cfg.Devices.Values)
                 if (r.Blocked || r.DownKbps > 0 || r.UpKbps > 0) return true;
@@ -490,6 +510,7 @@ namespace ModemHotspot
                 engine.Shaper.Stop();
                 engine.ShaperError = null;
                 stats = new Dictionary<string, DeviceStats>();
+                lastSnap.Clear();
             }
             else if (!need) engine.ShaperError = null;
         }
@@ -497,14 +518,74 @@ namespace ModemHotspot
         // Sends the saved limits to the limiter, for every device it knows by IP.
         void PushRules()
         {
+            if (busy && !engine.Running) return;
+            EnsureGuard();
             EnsureShaper();
             if (!engine.Shaper.Running) return;
             engine.Shaper.SetDefaults(cfg.DownKbps * 1000L, cfg.UpKbps * 1000L);
             foreach (ClientInfo c in clients)
             {
                 DeviceRule r = cfg.Rule(c.Mac);
-                engine.Shaper.SetDevice(c.Ip, Bps(r.DownKbps), Bps(r.UpKbps), r.Blocked);
+                engine.Shaper.SetDevice(c.Ip, Bps(r.DownKbps), Bps(r.UpKbps), r.Blocked || (c.Mac != null && overLimit.Contains(c.Mac)));
             }
+        }
+
+        // Ad blocker, social block and the sites log run while any of them is on.
+        void EnsureGuard()
+        {
+            if (!engine.Running) return;
+            bool on = cfg.AdBlock || cfg.BlockSocial || cfg.LogSites;
+            engine.SetGuard(on, cfg.AdBlock ? AdsSet() : null, cfg.BlockSocial ? socialSet : null, cfg.LogSites, sites);
+        }
+
+        // Built-in ad list at once; the full list (downloaded once a week) when it is ready.
+        HashSet<string> AdsSet()
+        {
+            if (adsSet == null)
+            {
+                adsSet = Blocklists.Set(Blocklists.AdsBuiltIn);
+                if (!adsLoading)
+                {
+                    adsLoading = true;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        string err = Blocklists.AdsStale ? Blocklists.DownloadAds() : null;
+                        HashSet<string> full = Blocklists.Ads();
+                        try
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                adsSet = full; adsLoading = false;
+                                engine.Log("Ad list: " + full.Count + " names" + (err != null ? " (download failed: " + err + ")" : ""));
+                                EnsureGuard();
+                            }));
+                        }
+                        catch { }
+                    });
+                }
+            }
+            return adsSet;
+        }
+
+        // Maximum devices: the first ones (in the order they came) are let in; the others stay connected
+        // to the WiFi without internet until a place is free (a device gone for 90 s frees its place).
+        void UpdateAdmission(List<ClientInfo> res)
+        {
+            DateTime now = DateTime.Now;
+            foreach (ClientInfo c in res) if (c.Online && c.Mac != null) lastSeen[c.Mac] = now;
+            admitted.RemoveAll(delegate(string mac) { DateTime t; return !lastSeen.TryGetValue(mac, out t) || (now - t).TotalSeconds > 90; });
+            overLimit.Clear();
+            if (cfg.MaxClients <= 0) return;
+            foreach (ClientInfo c in res)
+            {
+                if (!c.Online || c.Mac == null || admitted.Contains(c.Mac)) continue;
+                if (admitted.Count < cfg.MaxClients) admitted.Add(c.Mac);
+                else overLimit.Add(c.Mac);
+            }
+            foreach (ClientInfo c in res)
+                if (c.Mac != null && overLimit.Contains(c.Mac) && overNotified.Add(c.Mac) && cfg.Notify)
+                    tray.ShowBalloonTip(3000, AppInfo.Name, (cfg.Rule(c.Mac).Name.Length > 0 ? cfg.Rule(c.Mac).Name : c.Name) +
+                        " has no internet: the hotspot allows " + cfg.MaxClients + (cfg.MaxClients == 1 ? " device." : " devices."), ToolTipIcon.Info);
         }
 
         // ---------- device list ----------
@@ -529,6 +610,7 @@ namespace ModemHotspot
                 d.Line = line.ToString();
                 int down = r.DownKbps >= 0 ? r.DownKbps : cfg.DownKbps;
                 if (r.Blocked) { d.Chip = "Blocked"; d.ChipActive = false; }
+                else if (c.Mac != null && overLimit.Contains(c.Mac)) { d.Chip = "Over limit"; d.ChipActive = false; }
                 else { d.Chip = Ui.Limit(down); d.ChipActive = down > 0; }
                 items.Add(d);
             }
@@ -573,6 +655,10 @@ namespace ModemHotspot
             onlineSet.Clear();
             foreach (string ip in now) onlineSet.Add(ip);
             clients = res;
+            Dictionary<string, string> map = new Dictionary<string, string>();
+            foreach (ClientInfo c in res) if (c.Mac != null) map[c.Ip] = c.Mac;
+            ipToMac = map;
+            UpdateAdmission(res);
             PushRules();
 
             if (fresh.Count > 0 && cfg.Notify && (!Visible || WindowState == FormWindowState.Minimized))
@@ -588,6 +674,8 @@ namespace ModemHotspot
         {
             if (!engine.Running) return;
             stats = engine.Shaper.Running ? engine.Shaper.Snapshot() : new Dictionary<string, DeviceStats>();
+            CountUsage();
+            sites.Flush();
             long total = 0;
             foreach (DeviceStats s in stats.Values) total += s.BytesDown + s.BytesUp;
             if (total != lastBytes) { lastBytes = total; lastActive = DateTime.Now; }
@@ -599,6 +687,23 @@ namespace ModemHotspot
                 return;
             }
             RefreshState();
+        }
+
+        // Adds what each device used since the last second to the day's statistics.
+        void CountUsage()
+        {
+            if (!cfg.CountUsage) return;
+            foreach (KeyValuePair<string, DeviceStats> kv in stats)
+            {
+                string mac;
+                if (!ipToMac.TryGetValue(kv.Key, out mac)) continue;   // counted once the device is known
+                long[] last;
+                long d = kv.Value.BytesDown, u = kv.Value.BytesUp;
+                if (lastSnap.TryGetValue(kv.Key, out last) && d >= last[0] && u >= last[1]) { d -= last[0]; u -= last[1]; }
+                lastSnap[kv.Key] = new long[] { kv.Value.BytesDown, kv.Value.BytesUp };
+                usage.Add(mac, d, u);
+            }
+            if (++saveTick % 30 == 0) usage.Save();
         }
 
         // ---------- start / stop ----------
@@ -614,6 +719,7 @@ namespace ModemHotspot
             if (busy || demo) return;
             busy = true;
             header.SetBusy(true);
+            UseWaitCursor = true;
             miToggle.Enabled = false;
             RefreshState();
             try
@@ -624,6 +730,7 @@ namespace ModemHotspot
             {
                 busy = false;
                 header.SetBusy(false);
+                UseWaitCursor = false;
                 miToggle.Enabled = true;
                 RefreshState();
             }
@@ -642,13 +749,14 @@ namespace ModemHotspot
             header.Invalidate();
             Application.DoEvents();
 
-            string err = engine.Start(cfg.Ssid, cfg.Pass, cfg.Modem, delegate { Application.DoEvents(); });
+            string err = engine.Start(cfg.Ssid, cfg.Pass, cfg.Modem, cfg.Mode == 1, delegate { Application.DoEvents(); });
             if (err != null) { Fail("Could not turn on: " + err); return; }
 
             engine.ShaperError = null;
             clients = new List<ClientInfo>();
             stats = new Dictionary<string, DeviceStats>();
             onlineSet.Clear();
+            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear();
             lastActive = DateTime.Now; lastBytes = 0;
             PushRules();
             engine.Log(NeedShaper()
@@ -665,10 +773,20 @@ namespace ModemHotspot
             if (!Visible) tray.ShowBalloonTip(4000, AppInfo.Name, msg, ToolTipIcon.Warning);
         }
 
+        // Turning off takes a few seconds (sharing is reset); the window stays responsive meanwhile.
         void DoStop()
         {
             scanTimer.Stop(); rateTimer.Stop();
-            engine.Stop();
+            header.Status = "Turning off...";
+            header.Sub = "";
+            header.Invalidate();
+            CountUsage(); usage.Save(); sites.Flush();
+            using (ManualResetEvent done = new ManualResetEvent(false))
+            {
+                ThreadPool.QueueUserWorkItem(delegate { try { engine.Stop(); } catch { } finally { try { done.Set(); } catch { } } });
+                while (!done.WaitOne(30)) Application.DoEvents();
+            }
+            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear();
             clients = new List<ClientInfo>();
             stats = new Dictionary<string, DeviceStats>();
             onlineSet.Clear();
@@ -681,8 +799,8 @@ namespace ModemHotspot
                 ? "WinDivert.dll is missing next to the program: limits and blocking will not work."
                 : engine.ShaperError != null ? "Speed limiter is off: " + engine.ShaperError
                 : engine.Shaper.Running ? "Speed limiter is active."
-                : "The speed limiter runs only while a limit or a block is set.";
-            using (SettingsForm f = new SettingsForm(cfg, limiter, knownNames, appIcon))
+                : "The speed limiter starts with the hotspot when a limit, a block or data counting is on.";
+            using (SettingsForm f = new SettingsForm(cfg, limiter, knownNames, appIcon, usage, sites))
             {
                 if (f.ShowDialog(this) == DialogResult.OK)
                 {
@@ -742,6 +860,7 @@ namespace ModemHotspot
         {
             if (!demo) { try { SaveFields(); } catch { } }
             try { scanTimer.Stop(); rateTimer.Stop(); } catch { }
+            try { usage.Save(); sites.Flush(); } catch { }
             try { if (engine.Running) engine.Stop(); } catch { }
             try { tray.Visible = false; tray.Dispose(); } catch { }
             base.OnFormClosed(e);

@@ -9,24 +9,28 @@ namespace ModemHotspot
     {
         readonly Settings cfg;
         readonly CheckBox chkWindows, chkMinimized, chkAuto, chkTray, chkNotify;
-        readonly ComboBox cmbTheme, cmbDown, cmbUp, cmbOff;
+        readonly CheckBox chkAds, chkSocial, chkUsage, chkSites;
+        readonly ComboBox cmbTheme, cmbDown, cmbUp, cmbOff, cmbMode, cmbMax;
         readonly ListBox lstDevices;
         readonly List<string> deviceKeys = new List<string>();
         readonly Dictionary<string, string> knownNames;
         static readonly int[] OffMinutes = { 0, 5, 10, 15, 30, 60 };
+        static readonly int[] MaxDevices = { 0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20 };
 
         public bool ThemeChanged;
 
-        public SettingsForm(Settings cfg, string limiterStatus, Dictionary<string, string> knownNames, Icon icon)
+        public SettingsForm(Settings cfg, string limiterStatus, Dictionary<string, string> knownNames, Icon icon, UsageStore usage, SiteLog sites)
         {
             this.cfg = cfg;
             this.knownNames = knownNames;
             Text = "Settings";
             if (icon != null) Icon = icon;
-            int w = Ui.S(440);
-            ClientSize = new Size(w, Ui.S(640));
-            int x = Ui.S(20), y = Ui.S(14), cw = w - 2 * x;
+            int w = Ui.S(780);
+            ClientSize = new Size(w, Ui.S(600));
+            int x = Ui.S(20), cw = Ui.S(350), y = Ui.S(14);
+            int x2 = x + cw + Ui.S(40), y2 = Ui.S(14);
 
+            // ----- left column -----
             y = Head("Startup", x, y);
             chkWindows = Check("Start with Windows", cfg.StartWithWindows, x, ref y);
             chkMinimized = Check("Start hidden in the tray when Windows starts", cfg.StartMinimized, x + Ui.S(20), ref y);
@@ -39,12 +43,16 @@ namespace ModemHotspot
             chkNotify = Check("Show a message when a device connects", cfg.Notify, x, ref y);
             cmbTheme = Combo("Theme", new string[] { "Follow Windows", "Light", "Dark" }, cfg.Theme, x, ref y, cw);
 
-            y = Head("Speed limit for each device", x, y + Ui.S(8));
+            y = Head("Hotspot", x, y + Ui.S(8));
+            cmbMode = Combo("Hotspot type", new string[] { "Wi-Fi Direct", "Mobile Hotspot" }, cfg.Mode, x, ref y, cw);
+            Note("Wi-Fi Direct also works with USB modems. Mobile Hotspot is Windows' own (up to 8 devices).", x, ref y, cw);
+
+            y = Head("Speed limit for each device", x, y + Ui.S(4));
             cmbDown = LimitCombo("Download", cfg.DownKbps, x, ref y, cw);
             cmbUp = LimitCombo("Upload", cfg.UpKbps, x, ref y, cw);
             Note(limiterStatus, x, ref y, cw);
 
-            y = Head("Power saving", x, y + Ui.S(8));
+            y = Head("Power saving", x, y + Ui.S(4));
             string[] offs = new string[OffMinutes.Length];
             int offIdx = 0;
             for (int i = 0; i < OffMinutes.Length; i++)
@@ -54,18 +62,43 @@ namespace ModemHotspot
             }
             cmbOff = Combo("Turn off when no device is connected", offs, offIdx, x, ref y, cw);
 
-            y = Head("Saved devices (blocked, renamed or with their own limit)", x, y + Ui.S(8));
+            // ----- right column -----
+            y2 = Head("Protection", x2, y2);
+            chkAds = Check("Block ads (on every connected device)", cfg.AdBlock, x2, ref y2);
+            chkSocial = Check("Block social networks (Facebook, TikTok, Instagram...)", cfg.BlockSocial, x2, ref y2);
+            string[] maxNames = new string[MaxDevices.Length];
+            int maxIdx = 0;
+            for (int i = 0; i < MaxDevices.Length; i++)
+            {
+                maxNames[i] = MaxDevices[i] == 0 ? "No limit" : MaxDevices[i] + (MaxDevices[i] == 1 ? " device" : " devices");
+                if (MaxDevices[i] == cfg.MaxClients) maxIdx = i;
+            }
+            cmbMax = Combo("Maximum devices with internet", maxNames, maxIdx, x2, ref y2, cw);
+
+            y2 = Head("Statistics and logs", x2, y2 + Ui.S(8));
+            chkUsage = Check("Count the data each device uses", cfg.CountUsage, x2, ref y2);
+            chkSites = Check("Keep a list of sites visited by each device", cfg.LogSites, x2, ref y2);
+            Button bStats = new Button(); bStats.Text = "Usage statistics"; bStats.SetBounds(x2, y2 + Ui.S(2), Ui.S(140), Ui.S(28));
+            Button bSites = new Button(); bSites.Text = "Sites visited"; bSites.SetBounds(x2 + Ui.S(148), y2 + Ui.S(2), Ui.S(120), Ui.S(28));
+            bStats.Click += delegate { using (StatsForm f = new StatsForm(usage, cfg, knownNames)) f.ShowDialog(this); };
+            bSites.Click += delegate { sites.Flush(); using (SitesForm f = new SitesForm(cfg, knownNames)) f.ShowDialog(this); };
+            Controls.Add(bStats); Controls.Add(bSites);
+            y2 += Ui.S(38);
+
+            y2 = Head("Saved devices (blocked, renamed or with their own limit)", x2, y2 + Ui.S(8));
             lstDevices = new ListBox();
-            lstDevices.SetBounds(x, y, cw, Ui.S(92));
+            lstDevices.SetBounds(x2, y2, cw, Ui.S(110));
             lstDevices.IntegralHeight = false;
             Controls.Add(lstDevices);
-            y += Ui.S(98);
-            Button unblock = new Button(); unblock.Text = "Unblock"; unblock.SetBounds(x, y, Ui.S(96), Ui.S(28));
-            Button forget = new Button(); forget.Text = "Forget"; forget.SetBounds(x + Ui.S(104), y, Ui.S(96), Ui.S(28));
+            y2 += Ui.S(116);
+            Button unblock = new Button(); unblock.Text = "Unblock"; unblock.SetBounds(x2, y2, Ui.S(96), Ui.S(28));
+            Button forget = new Button(); forget.Text = "Forget"; forget.SetBounds(x2 + Ui.S(104), y2, Ui.S(96), Ui.S(28));
             unblock.Click += delegate { EditSelected(false); };
             forget.Click += delegate { EditSelected(true); };
             Controls.Add(unblock); Controls.Add(forget);
             FillDevices();
+
+            ClientSize = new Size(w, Math.Max(y, y2 + Ui.S(28)) + Ui.S(70));
 
             LinkLabel about = new LinkLabel(); about.Text = "About"; about.AutoSize = true;
             about.Location = new Point(x, ClientSize.Height - Ui.S(38));
@@ -191,6 +224,12 @@ namespace ModemHotspot
             cfg.DownKbps = LimitOf(cmbDown);
             cfg.UpKbps = LimitOf(cmbUp);
             cfg.AutoOffMin = OffMinutes[Math.Max(0, cmbOff.SelectedIndex)];
+            cfg.Mode = cmbMode.SelectedIndex == 1 ? 1 : 0;
+            cfg.AdBlock = chkAds.Checked;
+            cfg.BlockSocial = chkSocial.Checked;
+            cfg.MaxClients = MaxDevices[Math.Max(0, cmbMax.SelectedIndex)];
+            cfg.CountUsage = chkUsage.Checked;
+            cfg.LogSites = chkSites.Checked;
             DialogResult = DialogResult.OK;
             Close();
         }

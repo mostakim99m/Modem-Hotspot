@@ -7,11 +7,15 @@ Share your USB modem, mobile broadband or LAN internet as a WiFi hotspot — wit
 ## Features
 
 - One-tap power button; WiFi name, password and internet source right on the main screen.
+- Two hotspot types: **Wi-Fi Direct** (also with USB modems) or Windows' own **Mobile Hotspot**.
 - Works with USB modems and mobile broadband (where Windows' own Mobile Hotspot often refuses), LAN and WiFi.
 - Works on lines that only allow the PC itself (replies sent with TTL 1), where Windows' Mobile Hotspot shows "No internet".
 - Connected devices with live download/upload speed and data used.
 - **Speed limit per device** — one default for all, or a different limit for any device (download and upload).
 - **Block** a device's internet without kicking it off the WiFi; rename devices.
+- **Ad blocker** and **block social networks** for every connected device.
+- **Maximum devices**: only the first devices get internet.
+- **Usage statistics** per device (today, this month, ...) and a list of **sites visited**.
 - Turns itself off after a chosen time with no devices, to save mobile data.
 - Start with Windows (no UAC prompt), runs in the tray, light/dark theme that can follow Windows.
 
@@ -21,8 +25,8 @@ Get the latest version from **[Releases](https://github.com/mostakim99m/Modem-Ho
 
 | File | Description |
 |---|---|
-| `ModemHotspot-Setup-x.y.z.exe` | Installer |
-| `ModemHotspot-Portable-x.y.z.zip` | Portable — unzip to a permanent folder and run `ModemHotspot.exe` |
+| `ModemHotspot-Setup-x.y.exe` | Installer |
+| `ModemHotspot-Portable-x.y.zip` | Portable — unzip to a permanent folder and run `ModemHotspot.exe` |
 
 Requires 64-bit Windows 10 or 11 with a WiFi adapter, and administrator rights.
 

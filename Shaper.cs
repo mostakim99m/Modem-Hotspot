@@ -38,6 +38,9 @@ namespace ModemHotspot
         public const int ParamQueueLength = 0, ParamQueueTime = 1, ParamQueueSize = 2;
         public const int BatchMax = 255;
 
+        [DllImport("WinDivert.dll")]
+        public static extern bool WinDivertHelperCalcChecksums(byte[] packet, uint packetLen, byte[] addr, ulong flags);
+
         [DllImport("WinDivert.dll", SetLastError = true)]
         public static extern bool WinDivertShutdown(IntPtr handle, int how);
 
@@ -355,71 +358,87 @@ namespace ModemHotspot
         }
 
         // ---------- packet path ----------
+        // Packets are taken in batches (up to 255 per call); the ones that may pass now go back in one
+        // batch as well. One call per packet falls behind at full speed and shows up as latency.
         void RecvLoop(IntPtr h)
         {
-            byte[] buf = new byte[0xFFFF];
-            byte[] addr = new byte[WinDivert.AddrSize];
-            uint len;
+            const int A = WinDivert.AddrSize;
+            byte[] buf = new byte[WinDivert.BatchMax * 1600 + 0x10000];
+            byte[] addr = new byte[WinDivert.BatchMax * A];
+            byte[] outBuf = new byte[buf.Length];
+            byte[] outAddr = new byte[addr.Length];
+            uint len, sent;
             while (running)
             {
-                if (!WinDivert.WinDivertRecv(h, buf, (uint)buf.Length, out len, addr))
+                uint addrLen = (uint)addr.Length;
+                if (!WinDivert.WinDivertRecvEx(h, buf, (uint)buf.Length, out len, 0, addr, ref addrLen, IntPtr.Zero))
                 {
                     if (!running) break;
                     continue;
                 }
-                if (len < 20 || (buf[0] >> 4) != 4) { Pass(h, buf, len, addr); continue; }
-                uint src = ToUint(buf, 12), dst = ToUint(buf, 16);
-                bool up = src >= netFirst && src <= netLast && src != hostIp;
-                uint ip = up ? src : dst;
-                if (!up && !(dst >= netFirst && dst <= netLast && dst != hostIp)) { Pass(h, buf, len, addr); continue; }
-
-                Held held = null;
-                lock (lk)
+                int n = (int)(addrLen / A), off = 0, outLen = 0, outN = 0;
+                bool held = false;
+                for (int i = 0; i < n && off + 20 <= len; i++)
                 {
-                    Device d;
-                    if (!devices.TryGetValue(ip, out d))
+                    int plen = (buf[off] >> 4) == 4 ? (buf[off + 2] << 8) | buf[off + 3] : (int)len - off;
+                    if (plen < 20 || off + plen > len) plen = (int)len - off;
+                    int v = Classify(h, buf, off, plen, addr, i * A);   // 0 pass, 1 held, 2 dropped
+                    if (v == 0)
                     {
-                        d = new Device(); d.Ip = ip; Configure(d); devices[ip] = d;
+                        Buffer.BlockCopy(buf, off, outBuf, outLen, plen);
+                        Buffer.BlockCopy(addr, i * A, outAddr, outN * A, A);
+                        outLen += plen; outN++;
                     }
-                    Lane lane = up ? d.Up : d.Down;
-                    if (d.Blocked) { if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++; continue; }
-                    if (lane.Bps <= 0)
-                    {
-                        if (up) d.Stats.BytesUp += len; else d.Stats.BytesDown += len;
-                    }
-                    else
-                    {
-                        double now = Now;
-                        if (lane.NextFree < now - Burst) lane.NextFree = now - Burst;
-                        double due = Math.Max(now, lane.NextFree);
-                        if (due - now > MaxDelay || lane.Queued + len > MaxQueueBytes)
-                        {
-                            if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++;
-                            continue;
-                        }
-                        lane.NextFree = due + len * 8.0 / lane.Bps;
-                        if (up) d.Stats.BytesUp += len; else d.Stats.BytesDown += len;
-                        if (due > now)
-                        {
-                            held = new Held();
-                            held.Due = due; held.Len = (int)len; held.Handle = h; held.Lane = lane;
-                            held.Data = new byte[len]; Buffer.BlockCopy(buf, 0, held.Data, 0, (int)len);
-                            held.Addr = (byte[])addr.Clone();
-                            held.Seq = seq++;
-                            lane.Queued += (int)len;
-                            Push(held);
-                        }
-                    }
+                    else if (v == 1) held = true;
+                    off += plen;
                 }
-                if (held != null) wake.Set();
-                else Pass(h, buf, len, addr);
+                if (outN > 0) WinDivert.WinDivertSendEx(h, outBuf, (uint)outLen, out sent, 0, outAddr, (uint)(outN * A), IntPtr.Zero);
+                if (held) wake.Set();
             }
         }
 
-        static void Pass(IntPtr h, byte[] buf, uint len, byte[] addr)
+        // Decides one packet: 0 = send on now, 1 = held back by the speed limit, 2 = dropped.
+        int Classify(IntPtr h, byte[] buf, int off, int len, byte[] addrs, int addrOff)
         {
-            uint sent;
-            WinDivert.WinDivertSend(h, buf, len, out sent, addr);
+            if (len < 20 || (buf[off] >> 4) != 4) return 0;
+            uint src = ToUint(buf, off + 12), dst = ToUint(buf, off + 16);
+            bool up = src >= netFirst && src <= netLast && src != hostIp;
+            uint ip = up ? src : dst;
+            if (!up && !(dst >= netFirst && dst <= netLast && dst != hostIp)) return 0;
+            lock (lk)
+            {
+                Device d;
+                if (!devices.TryGetValue(ip, out d))
+                {
+                    d = new Device(); d.Ip = ip; Configure(d); devices[ip] = d;
+                }
+                Lane lane = up ? d.Up : d.Down;
+                if (d.Blocked) { if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++; return 2; }
+                if (lane.Bps <= 0)
+                {
+                    if (up) d.Stats.BytesUp += len; else d.Stats.BytesDown += len;
+                    return 0;
+                }
+                double now = Now;
+                if (lane.NextFree < now - Burst) lane.NextFree = now - Burst;
+                double due = Math.Max(now, lane.NextFree);
+                if (due - now > MaxDelay || lane.Queued + len > MaxQueueBytes)
+                {
+                    if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++;
+                    return 2;
+                }
+                lane.NextFree = due + len * 8.0 / lane.Bps;
+                if (up) d.Stats.BytesUp += len; else d.Stats.BytesDown += len;
+                if (due <= now) return 0;
+                Held x = new Held();
+                x.Due = due; x.Len = len; x.Handle = h; x.Lane = lane;
+                x.Data = new byte[len]; Buffer.BlockCopy(buf, off, x.Data, 0, len);
+                x.Addr = new byte[WinDivert.AddrSize]; Buffer.BlockCopy(addrs, addrOff, x.Addr, 0, WinDivert.AddrSize);
+                x.Seq = seq++;
+                lane.Queued += len;
+                Push(x);
+                return 1;
+            }
         }
 
         void SendLoop()
