@@ -15,7 +15,7 @@ namespace ModemHotspot
     static class AppInfo
     {
         public const string Name = "Modem Hotspot";
-        public static readonly string Version = typeof(AppInfo).Assembly.GetName().Version.ToString(3);
+        public static readonly string Version = typeof(AppInfo).Assembly.GetName().Version.ToString(2);
         public const string Developer = "Mostakim Alam";
     }
 

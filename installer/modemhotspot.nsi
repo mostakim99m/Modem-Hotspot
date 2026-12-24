@@ -6,7 +6,7 @@ SetCompressor /SOLID lzma
 
 !define APP      "Modem Hotspot"
 !ifndef VERSION
-  !define VERSION "2.0.2"  ; the GitHub workflow passes /DVERSION=x.y.z
+  !define VERSION "2.1"  ; the GitHub workflow passes /DVERSION=x.y.z
 !endif
 !define EXE      "ModemHotspot.exe"
 !define UNKEY    "Software\Microsoft\Windows\CurrentVersion\Uninstall\ModemHotspot"
@@ -18,7 +18,10 @@ InstallDirRegKey HKLM "${UNKEY}" "InstallLocation"
 RequestExecutionLevel admin
 BrandingText "${APP} ${VERSION}"
 
-VIProductVersion "${VERSION}.0"
+!ifndef VIVERSION
+  !define VIVERSION "${VERSION}.0.0"  ; four parts, as Windows wants them (the workflow passes it)
+!endif
+VIProductVersion "${VIVERSION}"
 VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "FileDescription" "${APP} Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
