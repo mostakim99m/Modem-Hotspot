@@ -317,7 +317,7 @@ namespace ModemHotspot
                 bool measured = engine.Shaper.Running || demo;
                 header.Sub = n + (n == 1 ? " device" : " devices") +
                     (measured ? "  \u00B7  \u2193 " + Ui.Speed(down) + "  \u2191 " + Ui.Speed(up) : "") +
-                    (engine.ShaperError != null && !demo ? "\nSpeed limit off: " + engine.ShaperError : "");
+                    (engine.ShaperError != null && !demo ? "\nSpeed limiter not running" : "");
             }
             else
             {

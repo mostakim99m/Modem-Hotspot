@@ -343,10 +343,24 @@ try {
 ";
 
         const string ResetScript = @"
+param([string]$Mode)
 $ErrorActionPreference='SilentlyContinue'
 regsvr32 /s hnetcfg.dll
 $m = New-Object -ComObject HNetCfg.HNetShare
 foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($c); if($g.SharingEnabled){$g.DisableSharing()} }
+# Windows Mobile Hotspot: the service is killed on stop, so its own clean-up never runs; turn it off here.
+if($Mode -eq 'mobile'){ try {
+  $null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+  $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+  $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+  $rt = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]
+  foreach($cp in [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()){
+    try {
+      $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($cp)
+      if([string]$tm.TetheringOperationalState -ne 'Off'){ $t = $asTask.MakeGenericMethod($rt).Invoke($null, @($tm.StopTetheringAsync())); $t.Wait(10000) | Out-Null }
+    } catch {}
+  }
+} catch {} }
 ";
 
         // ---------- powershell helpers ----------
@@ -397,6 +411,47 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             return null;
         }
 
+        // The hotspot adapter and address as the service reported them ("hotspot adapter (came up): NAME | ...",
+        // "hotspot address: IP ..."). Looking adapters up by description alone picked the wrong Wi-Fi Direct
+        // adapter on the owner's PC (no address -> no limiter, no device list).
+        volatile string hotspotName, hotspotIpText;
+        bool startedMobile;
+
+        void NoteHotspot(string line)
+        {
+            const string a = "hotspot adapter (came up): ", b = "hotspot address: ", c = "hotspot moved: ";
+            if (line.StartsWith(a)) hotspotName = line.Substring(a.Length).Split('|')[0].Trim();
+            else if (line.StartsWith(b)) { string ip = line.Substring(b.Length).Split(' ')[0].Trim(); IPAddress t; if (IPAddress.TryParse(ip, out t)) hotspotIpText = ip; }
+            else if (line.IndexOf(c) >= 0) { int i = line.IndexOf(" -> "); if (i > 0) hotspotName = line.Substring(i + 4).Split(';')[0].Trim(); }
+        }
+
+        public NetworkInterface HotspotNic()
+        {
+            string name = hotspotName;
+            if (!string.IsNullOrEmpty(name))
+                try { foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces()) if (n.Name == name) return n; } catch { }
+            // an adapter that has the hotspot address
+            string ip = hotspotIpText;
+            if (!string.IsNullOrEmpty(ip))
+                try
+                {
+                    foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+                        foreach (UnicastIPAddressInformation u in n.GetIPProperties().UnicastAddresses)
+                            if (u.Address.ToString() == ip) return n;
+                }
+                catch { }
+            return FindHotspotAdapter();
+        }
+
+        public IPAddress HotspotIp()
+        {
+            NetworkInterface n = HotspotNic();
+            IPAddress a = n == null ? null : GetIPv4(n);
+            if (a != null) return a;
+            IPAddress t;
+            return hotspotIpText != null && IPAddress.TryParse(hotspotIpText, out t) ? t : null;
+        }
+
         public static NetworkInterface FindHotspotAdapter()
         {
             NetworkInterface fallback = null;
@@ -440,6 +495,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
 
         public string Start(string ssid, string pass, string modem, bool mobile, Action pump)
         {
+            hotspotName = null; hotspotIpText = null; startedMobile = mobile;
             lock (lk)
             {
                 svcMsg = null;
@@ -458,7 +514,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                 if (e.Data == null) return;
                 lock (lk)
                 {
-                    if (e.Data.StartsWith("LOG ")) log.Add(e.Data.Substring(4));
+                    if (e.Data.StartsWith("LOG ")) { log.Add(e.Data.Substring(4)); NoteHotspot(e.Data.Substring(4)); }
                     else if (e.Data.StartsWith("READY") || e.Data.StartsWith("ERR")) svcMsg = e.Data;
                 }
                 if (Running && e.Data.StartsWith("LOG ")) WriteLog();   // watcher lines while the hotspot runs
@@ -503,8 +559,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             Guard.Sites = sites;
             if (!on) { if (Guard.Running) Guard.Stop(); GuardError = null; return null; }
             if (Guard.Running) return null;
-            NetworkInterface ni = FindHotspotAdapter();
-            IPAddress ip = ni == null ? null : GetIPv4(ni);
+            IPAddress ip = HotspotIp();
             if (ip == null) { GuardError = "Hotspot network address not found."; return GuardError; }
             byte[] b = ip.GetAddressBytes();
             string pre = b[0] + "." + b[1] + "." + b[2] + ".";
@@ -525,8 +580,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                 foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
                     if (n.Name == modem) { wan = n; break; }
                 IPAddress wanIp = wan == null ? null : GetIPv4(wan);
-                NetworkInterface lan = FindHotspotAdapter();
-                IPAddress lanIp = lan == null ? null : GetIPv4(lan);
+                IPAddress lanIp = HotspotIp();
                 if (wanIp == null || lanIp == null) { Log("TTL repair: not started (addresses not found)"); return; }
                 int idx = wan.GetIPProperties().GetIPv4Properties().Index;
                 byte[] b = lanIp.GetAddressBytes();
@@ -546,7 +600,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
 
         void ResetSharing()
         {
-            RunPs("mh_reset.ps1", ResetScript, "");
+            RunPs("mh_reset.ps1", ResetScript, startedMobile ? "-Mode mobile" : "");
         }
 
         public void Stop()
@@ -571,9 +625,12 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
         // Starts the speed limiter on the hotspot subnet. Returns null on success.
         public string StartShaper()
         {
-            NetworkInterface ni = FindHotspotAdapter();
-            IPAddress ip = ni == null ? null : GetIPv4(ni);
-            if (ip == null) { ShaperError = "Hotspot network address not found."; return ShaperError; }
+            IPAddress ip = HotspotIp();
+            if (ip == null)
+            {
+                if (ShaperError == null) Log("Speed limiter: hotspot address not found (adapter " + hotspotName + ", address " + hotspotIpText + ")");
+                ShaperError = "Hotspot network address not found."; return ShaperError;
+            }
             byte[] b = ip.GetAddressBytes();
             string pre = b[0] + "." + b[1] + "." + b[2] + ".";
             int wanIdx = 0; string wanIp = null;
@@ -589,7 +646,8 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             }
             catch { }
             ShaperError = Shaper.Start(pre + "1", pre + "254", ip.ToString(), wanIdx, wanIp);
-            Log(ShaperError == null ? "Speed limiter: on" + (wanIdx > 0 ? " (downloads at " + shareFrom + ")" : "") : "Speed limiter: failed - " + ShaperError);
+            if (ShaperError == null) Log("Speed limiter: on, hotspot " + ip + (wanIdx > 0 ? ", downloads at " + shareFrom + " " + wanIp : ""));
+            else Log("Speed limiter: failed - " + ShaperError);
             return ShaperError;
         }
 
@@ -637,7 +695,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
         public List<ClientInfo> ScanClients()
         {
             List<ClientInfo> rows = new List<ClientInfo>();
-            NetworkInterface ni = FindHotspotAdapter();
+            NetworkInterface ni = HotspotNic();
             if (ni == null) return rows;
             int idx;
             try { idx = ni.GetIPProperties().GetIPv4Properties().Index; }
