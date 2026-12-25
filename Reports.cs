@@ -8,15 +8,17 @@ namespace ModemHotspot
 {
     static class Names
     {
+        public const string Unknown = "Unknown device";
+
         // Name shown for a device: the one given by the owner, else the one found on the network.
         public static string Of(Settings cfg, Dictionary<string, string> known, string mac)
         {
-            if (string.IsNullOrEmpty(mac)) return "Device";
+            if (string.IsNullOrEmpty(mac)) return Unknown;
             DeviceRule r;
             if (cfg.Devices.TryGetValue(mac, out r) && r.Name.Length > 0) return r.Name;
             string n;
-            if (known.TryGetValue(mac, out n) && n.Length > 0) return n;
-            return "Device";
+            if (known.TryGetValue(mac, out n) && n.Length > 0 && n != "Resolving...") return n;
+            return Unknown;
         }
 
         public static ListView List(Control parent, Rectangle bounds, params object[] columns)
@@ -42,8 +44,23 @@ namespace ModemHotspot
                 Rectangle r = new Rectangle(e.Bounds.X + Ui.S(6), e.Bounds.Y, e.Bounds.Width - Ui.S(12), e.Bounds.Height);
                 TextRenderer.DrawText(e.Graphics, e.Header.Text.Trim(), lv.Font, r, Pal.Sub, f);
             };
-            lv.DrawItem += delegate(object o, DrawListViewItemEventArgs e) { e.DrawDefault = true; };
-            lv.DrawSubItem += delegate(object o, DrawListViewSubItemEventArgs e) { e.DrawDefault = true; };
+            // Rows drawn by the app too: Windows' hover highlight turns the text black in the dark theme.
+            lv.DrawItem += delegate(object o, DrawListViewItemEventArgs e)
+            {
+                using (SolidBrush b = new SolidBrush(e.Item.Selected ? Pal.Select : Pal.Input)) e.Graphics.FillRectangle(b, e.Bounds);
+            };
+            lv.DrawSubItem += delegate(object o, DrawListViewSubItemEventArgs e)
+            {
+                Rectangle b = e.Bounds;
+                if (e.ColumnIndex == 0) b.Width = lv.Columns[0].Width;
+                using (SolidBrush br = new SolidBrush(e.Item.Selected ? Pal.Select : Pal.Input)) e.Graphics.FillRectangle(br, b);
+                HorizontalAlignment al = lv.Columns[e.ColumnIndex].TextAlign;
+                TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
+                    (al == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left);
+                Rectangle r = new Rectangle(b.X + Ui.S(6), b.Y, b.Width - Ui.S(12), b.Height);
+                Color c = e.Item.Selected ? Pal.Text : e.Item.ForeColor;
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, lv.Font, r, c, f);
+            };
             // dark scroll bars and the header area right of the last column
             lv.HandleCreated += delegate
             {
@@ -188,13 +205,13 @@ namespace ModemHotspot
             cmbDate.SetBounds(x + Ui.S(272), Ui.S(16), Ui.S(150), Ui.S(26));
             cmbDate.SelectedIndexChanged += delegate { Fill(); };
             Controls.Add(cmbDate);
-            chkBlocked = new CheckBox(); chkBlocked.Text = "Only blocked"; chkBlocked.AutoSize = true;
+            chkBlocked = new FlatCheck(); chkBlocked.Text = "Only blocked"; chkBlocked.AutoSize = true;
             chkBlocked.Location = new Point(x + Ui.S(436), Ui.S(18));
             chkBlocked.CheckedChanged += delegate { Fill(); };
             Controls.Add(chkBlocked);
 
             lv = Names.List(this, new Rectangle(x, Ui.S(54), w - 2 * x, Ui.S(380)),
-                "Time", 130, "Device", 150, "Site", 290, "", 70);
+                "Time", 130, "Device", 160, "Site", 290, "", 60);
 
             lblCount = new Label(); lblCount.AutoSize = true; lblCount.Tag = "sub"; lblCount.Location = new Point(x, Ui.S(442));
             Controls.Add(lblCount);
@@ -249,8 +266,9 @@ namespace ModemHotspot
                 bool blocked = p.Length > 4 && p[4] == "blocked";
                 if (chkBlocked.Checked && !blocked) continue;
                 if (cmbDate.SelectedIndex > 0 && !p[0].StartsWith((string)cmbDate.SelectedItem)) continue;
+                // by MAC (the IP can change on every connect); the IP only for old entries without one
                 string dev = Names.Of(cfg, known, p[2]);
-                if (dev == "Device") dev = p[1];
+                if (dev == Names.Unknown) dev = p[2].Length > 0 ? p[2] : p[1];
                 if (f.Length > 0 && p[3].IndexOf(f, StringComparison.OrdinalIgnoreCase) < 0 && dev.IndexOf(f, StringComparison.OrdinalIgnoreCase) < 0) continue;
                 ListViewItem it = new ListViewItem(p[0]);
                 it.SubItems.Add(dev);

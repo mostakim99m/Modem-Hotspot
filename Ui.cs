@@ -205,6 +205,20 @@ namespace ModemHotspot
             return p;
         }
 
+        // A tick mark inside a square.
+        public static void Tick(Graphics g, RectangleF r, Color c)
+        {
+            float w = r.Width;
+            using (Pen p = new Pen(c, Math.Max(1.6f, w * 0.13f)))
+            {
+                p.StartCap = p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round;
+                g.DrawLines(p, new PointF[] {
+                    new PointF(r.X + w * 0.24f, r.Y + w * 0.52f),
+                    new PointF(r.X + w * 0.42f, r.Y + w * 0.70f),
+                    new PointF(r.X + w * 0.76f, r.Y + w * 0.32f) });
+            }
+        }
+
         public static void GlyphText(Graphics g, string glyph, float pt, Color c, Rectangle r)
         {
             using (Font f = new Font(Glyph.FontName, pt))
@@ -213,7 +227,7 @@ namespace ModemHotspot
 
         public static void ThemeMenu(ToolStrip m)
         {
-            m.Renderer = new ToolStripProfessionalRenderer(new MenuColors());
+            m.Renderer = new MenuRenderer();
             m.BackColor = Pal.Card;
             m.ForeColor = Pal.Text;
             foreach (ToolStripItem it in m.Items) ThemeItem(it);
@@ -226,7 +240,7 @@ namespace ModemHotspot
             ToolStripMenuItem mi = it as ToolStripMenuItem;
             if (mi != null && mi.HasDropDownItems)
             {
-                mi.DropDown.Renderer = new ToolStripProfessionalRenderer(new MenuColors());
+                mi.DropDown.Renderer = new MenuRenderer();
                 mi.DropDown.BackColor = Pal.Card;
                 foreach (ToolStripItem c in mi.DropDownItems) ThemeItem(c);
             }
@@ -249,6 +263,88 @@ namespace ModemHotspot
         public override Color CheckBackground { get { return Pal.Chip; } }
         public override Color CheckSelectedBackground { get { return Pal.Chip; } }
         public override Color CheckPressedBackground { get { return Pal.Chip; } }
+    }
+
+    // Menus in the app's colours, with a tick and arrows that can be seen in the dark theme
+    // (the standard renderer draws them black).
+    class MenuRenderer : ToolStripProfessionalRenderer
+    {
+        public MenuRenderer() : base(new MenuColors()) { RoundedEdges = false; }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = e.ImageRectangle;
+            int s = Math.Min(r.Width, r.Height);
+            RectangleF box = new RectangleF(r.X + (r.Width - s) / 2f, r.Y + (r.Height - s) / 2f, s, s);
+            using (SolidBrush b = new SolidBrush(Pal.Accent)) using (GraphicsPath gp = Ui.Round(box, Ui.S(4))) g.FillPath(b, gp);
+            Ui.Tick(g, box, Color.White);
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = e.Item != null && !e.Item.Enabled ? Pal.Border : Pal.Sub;
+            base.OnRenderArrow(e);
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? Pal.Text : Pal.Sub;
+            base.OnRenderItemText(e);
+        }
+    }
+
+    // Check box drawn by the app: an accent box with a white tick when on, a clear outline when off,
+    // and plainly dimmed when it cannot be used.
+    class FlatCheck : CheckBox
+    {
+        bool hover;
+
+        public FlatCheck()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            Cursor = Cursors.Hand;
+        }
+
+        public static Color DisabledText { get { return Pal.Dark ? Color.FromArgb(92, 97, 110) : Color.FromArgb(170, 175, 186); } }
+
+        public override Size GetPreferredSize(Size proposed)
+        {
+            Size t = TextRenderer.MeasureText(Text, Font);
+            return new Size(t.Width + Ui.S(26), Math.Max(Ui.S(22), t.Height + Ui.S(4)));
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Pal.Bg);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int s = Ui.S(16);
+            RectangleF box = new RectangleF(1, (Height - s) / 2f, s, s);
+            using (GraphicsPath gp = Ui.Round(box, Ui.S(3.5f)))
+            {
+                if (Checked)
+                {
+                    Color c = Enabled ? Pal.Accent : Color.FromArgb(Pal.Dark ? 70 : 110, Pal.Accent);
+                    using (SolidBrush b = new SolidBrush(c)) g.FillPath(b, gp);
+                    Ui.Tick(g, box, Enabled ? Color.White : Color.FromArgb(Pal.Dark ? 140 : 230, Color.White));
+                }
+                else
+                {
+                    using (SolidBrush b = new SolidBrush(Enabled ? Pal.Input : Pal.Bg)) g.FillPath(b, gp);
+                    Color bc = !Enabled ? Pal.Border : (hover || Focused ? Pal.Accent : Pal.Sub);
+                    using (Pen p = new Pen(bc, Ui.S(1.3f))) g.DrawPath(p, gp);
+                }
+            }
+            Rectangle tr = new Rectangle(s + Ui.S(8), 0, Width - s - Ui.S(8), Height);
+            TextRenderer.DrawText(g, Text, Font, tr, Enabled ? Pal.Text : DisabledText,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
     }
 
     // Base for the owner-drawn parts: double buffered, no flicker.
@@ -730,6 +826,7 @@ namespace ModemHotspot
         {
             Text = "About " + AppInfo.Name;
             ClientSize = new Size(Ui.S(400), Ui.S(250));
+            StartPosition = FormStartPosition.CenterScreen;   // opened from the tray, without the main window
             if (icon != null)
             {
                 Icon = icon;

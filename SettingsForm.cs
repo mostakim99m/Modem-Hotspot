@@ -32,7 +32,7 @@ namespace ModemHotspot
             if (icon != null) Icon = icon;
             int w = Ui.S(440), x = Ui.S(20), cw = w - 2 * x;
             int top = Ui.S(52);
-            string[] tabNames = { "General", "Hotspot", "Protection", "Devices" };
+            string[] tabNames = { "General", "Hotspot", "Protection", "Devices", "About" };
 
             // tab strip: page names, the selected one in the accent colour with a bar under it
             int tx = x;
@@ -44,7 +44,7 @@ namespace ModemHotspot
                 int idx = i;
                 t.Click += delegate { ShowPage(idx); };
                 Controls.Add(t); tabs.Add(t);
-                tx += TextRenderer.MeasureText(tabNames[i], t.Font).Width + Ui.S(18);
+                tx += TextRenderer.MeasureText(tabNames[i], t.Font).Width + Ui.S(14);
             }
             tabBar = new Panel(); tabBar.Height = Ui.S(3);
             Controls.Add(tabBar);
@@ -110,7 +110,7 @@ namespace ModemHotspot
             Button bStats = new Button(); bStats.Text = "Usage statistics"; bStats.SetBounds(x, y + Ui.S(4), Ui.S(140), Ui.S(30));
             Button bSites = new Button(); bSites.Text = "Sites visited"; bSites.SetBounds(x + Ui.S(148), y + Ui.S(4), Ui.S(120), Ui.S(30));
             bStats.Click += delegate { using (StatsForm f = new StatsForm(usage, cfg, knownNames)) f.ShowDialog(this); };
-            bSites.Click += delegate { sites.Flush(); using (SitesForm f = new SitesForm(cfg, knownNames)) f.ShowDialog(this); };
+            bSites.Click += delegate { sites.Flush(true); using (SitesForm f = new SitesForm(cfg, knownNames)) f.ShowDialog(this); };
             host.Controls.Add(bStats); host.Controls.Add(bSites);
             y += Ui.S(42);
             heights[2] = y;
@@ -134,18 +134,44 @@ namespace ModemHotspot
             heights[3] = y;
             FillDevices();
 
+            // ----- About -----
+            host = NewPage(top, w);
+            y = Ui.S(8);
+            if (icon != null)
+            {
+                PictureBox pb = new PictureBox();
+                pb.SetBounds(x, y, Ui.S(48), Ui.S(48));
+                pb.SizeMode = PictureBoxSizeMode.Zoom;
+                pb.Image = new Icon(icon, 48, 48).ToBitmap();
+                host.Controls.Add(pb);
+            }
+            Label an = new Label(); an.Text = AppInfo.Name; an.Font = new Font("Segoe UI Semibold", 14f);
+            an.AutoSize = true; an.Location = new Point(x + Ui.S(62), y - Ui.S(2));
+            Label av = new Label(); av.Text = "Version " + AppInfo.Version; av.Tag = "sub"; av.AutoSize = true;
+            av.Location = new Point(x + Ui.S(64), y + Ui.S(28));
+            host.Controls.Add(an); host.Controls.Add(av);
+            y += Ui.S(64);
+            Label ad = new Label();
+            ad.Text = "Share your USB modem, mobile broadband or LAN internet as a WiFi hotspot. " +
+                      "Shows connected devices with their speed and data, with speed limits and blocking per device.";
+            ad.SetBounds(x, y, cw, Ui.S(58));
+            host.Controls.Add(ad);
+            y += Ui.S(62);
+            Label adev = new Label(); adev.Text = "Developed by " + AppInfo.Developer; adev.Tag = "head";
+            adev.Font = new Font("Segoe UI Semibold", 10.5f); adev.AutoSize = true; adev.Location = new Point(x, y);
+            host.Controls.Add(adev);
+            y += Ui.S(28);
+            Note("Speed limits use WinDivert (LGPL v3).", x, ref y, cw);
+            heights[4] = y;
+
             int pageH = 0;
             foreach (int h in heights) pageH = Math.Max(pageH, h);
             foreach (Panel pg in pages) pg.Height = pageH;
             host = this;
             ClientSize = new Size(w, top + pageH + Ui.S(64));
 
-            LinkLabel about = new LinkLabel(); about.Text = "About"; about.AutoSize = true;
-            about.Location = new Point(x, ClientSize.Height - Ui.S(38));
-            about.LinkClicked += delegate { using (AboutForm f = new AboutForm(Icon)) f.ShowDialog(this); };
-            Controls.Add(about);
             LinkLabel diag = new LinkLabel(); diag.Text = "Diagnostics log"; diag.AutoSize = true;
-            diag.Location = new Point(x + Ui.S(52), ClientSize.Height - Ui.S(38));
+            diag.Location = new Point(x, ClientSize.Height - Ui.S(38));
             diag.LinkClicked += delegate
             {
                 if (System.IO.File.Exists(HotspotEngine.LogPath)) System.Diagnostics.Process.Start("notepad.exe", "\"" + HotspotEngine.LogPath + "\"");
@@ -196,7 +222,7 @@ namespace ModemHotspot
 
         CheckBox Check(string text, bool value, int x, ref int y)
         {
-            CheckBox c = new CheckBox(); c.Text = text; c.Checked = value; c.AutoSize = true;
+            CheckBox c = new FlatCheck(); c.Text = text; c.Checked = value; c.AutoSize = true;
             c.Location = new Point(x, y);
             host.Controls.Add(c);
             y += Ui.S(26);
@@ -222,17 +248,44 @@ namespace ModemHotspot
             vals.Add(0);
             vals.AddRange(Ui.LimitPresets);
             if (kbps > 0 && !vals.Contains(kbps)) { vals.Add(kbps); vals.Sort(); }
-            string[] names = new string[vals.Count];
+            string[] names = new string[vals.Count + 1];
             for (int i = 0; i < vals.Count; i++) names[i] = Ui.Limit(vals[i]);
+            names[vals.Count] = "Custom...";
             ComboBox c = Combo(label, names, vals.IndexOf(Math.Max(0, kbps)), x, ref y, cw);
             c.Tag = vals;
+            int last = c.SelectedIndex;
+            bool busy = false;
+            c.SelectedIndexChanged += delegate
+            {
+                if (busy) return;
+                if (c.SelectedIndex != vals.Count) { last = c.SelectedIndex; return; }
+                busy = true;
+                int now = last >= 0 && last < vals.Count ? vals[last] : 0;
+                string sv = PromptForm.Ask(this, "Speed limit", label + " limit in Mbps (for example 1.5):", now > 0 ? (now / 1000.0).ToString("0.###") : "");
+                double mb;
+                int pick = last;
+                if (sv != null && double.TryParse(sv.Replace(',', '.'), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out mb) && mb >= 0 && mb <= 1000)
+                {
+                    int k = (int)Math.Round(mb * 1000);
+                    if (!vals.Contains(k))
+                    {
+                        vals.Add(k); vals.Sort();
+                        c.Items.Insert(vals.IndexOf(k), Ui.Limit(k));
+                    }
+                    pick = vals.IndexOf(k);
+                }
+                c.SelectedIndex = pick;
+                last = pick;
+                busy = false;
+            };
             return c;
         }
 
         static int LimitOf(ComboBox c)
         {
             List<int> vals = (List<int>)c.Tag;
-            return c.SelectedIndex < 0 ? 0 : vals[c.SelectedIndex];
+            return c.SelectedIndex < 0 || c.SelectedIndex >= vals.Count ? 0 : vals[c.SelectedIndex];
         }
 
         void Note(string text, int x, ref int y, int cw)

@@ -246,7 +246,7 @@ namespace ModemHotspot
     {
         readonly object lk = new object();
         readonly Dictionary<string, DateTime> recent = new Dictionary<string, DateTime>();
-        readonly List<string> pending = new List<string>();
+        readonly List<string[]> pending = new List<string[]>();   // time, ip, mac, site, blocked
         public Func<string, string> MacOf;   // IP -> MAC, from the device list
         const long MaxBytes = 8L * 1024 * 1024;
 
@@ -267,20 +267,36 @@ namespace ModemHotspot
                 if (recent.TryGetValue(key, out last) && (now - last).TotalSeconds < 60) return;
                 recent[key] = now;
                 if (recent.Count > 5000) recent.Clear();
-                string mac = "";
-                try { if (MacOf != null) mac = MacOf(ip) ?? ""; } catch { }
-                pending.Add(now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "\t" + ip + "\t" + mac + "\t" + site + (blocked ? "\tblocked" : ""));
+                pending.Add(new string[] { now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), ip, "", site, blocked ? "blocked" : "" });
             }
         }
 
         // Writes what was collected (called every few seconds from the UI timer).
-        public void Flush()
+        public void Flush() { Flush(false); }
+
+        // force: write everything now (stop and exit), with or without a MAC.
+        public void Flush(bool force)
         {
             string[] lines;
             lock (lk)
             {
                 if (pending.Count == 0) return;
-                lines = pending.ToArray(); pending.Clear();
+                // the MAC is looked up now, not at the lookup: a device that just joined is in the list a moment later
+                List<string> ready = new List<string>();
+                List<string[]> wait = new List<string[]>();
+                DateTime now = DateTime.Now;
+                foreach (string[] e in pending)
+                {
+                    string mac = "";
+                    try { if (MacOf != null) mac = MacOf(e[1]) ?? ""; } catch { }
+                    DateTime at;
+                    bool old = !DateTime.TryParseExact(e[0], "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) || (now - at).TotalSeconds > 15;
+                    if (mac.Length == 0 && !old && !force) { wait.Add(e); continue; }
+                    ready.Add(e[0] + "\t" + e[1] + "\t" + mac + "\t" + e[3] + (e[4].Length > 0 ? "\t" + e[4] : ""));
+                }
+                pending.Clear(); pending.AddRange(wait);
+                if (ready.Count == 0) return;
+                lines = ready.ToArray();
             }
             try
             {

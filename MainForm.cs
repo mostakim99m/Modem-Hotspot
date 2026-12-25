@@ -25,6 +25,7 @@ namespace ModemHotspot
         NotifyIcon tray;
         ContextMenuStrip trayMenu;
         ToolStripMenuItem miOpen, miToggle, miSettings, miAbout, miExit;
+        bool aboutOpen;
         System.Windows.Forms.Timer scanTimer, rateTimer;
         Icon appIcon;
         EventWaitHandle showEvent;
@@ -70,7 +71,7 @@ namespace ModemHotspot
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9.75f);
-            ClientSize = new Size(Ui.S(380), Ui.S(650));
+            ClientSize = new Size(Ui.S(380), Ui.S(610));
             KeyPreview = true;
 
             try { appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -186,16 +187,19 @@ namespace ModemHotspot
             txtSsid.BorderStyle = BorderStyle.None; txtSsid.TextAlign = HorizontalAlignment.Right;
             txtSsid.Font = new Font("Segoe UI Semibold", 9.75f);
             txtSsid.MaxLength = 32; txtSsid.Text = cfg.Ssid;
-            txtSsid.SetBounds(vx, RowY(0) + Ui.S(13), vw - Ui.S(22), Ui.S(20));
-            txtSsid.Leave += delegate { SaveFields(); };
+            int tw = w - Ui.S(52) - vx;   // inside the drawn input box (see PaintRows)
+            txtSsid.SetBounds(vx, RowY(0) + Ui.S(13), tw, Ui.S(20));
+            txtSsid.Enter += delegate { rows.Invalidate(); };
+            txtSsid.Leave += delegate { SaveFields(); rows.Invalidate(); };
             rows.Controls.Add(txtSsid);
 
             txtPass = new TextBox();
             txtPass.BorderStyle = BorderStyle.None; txtPass.TextAlign = HorizontalAlignment.Right;
             txtPass.Font = txtSsid.Font; txtPass.MaxLength = 63; txtPass.Text = cfg.Pass;
             txtPass.UseSystemPasswordChar = true;
-            txtPass.SetBounds(vx, RowY(1) + Ui.S(13), vw - Ui.S(22), Ui.S(20));
-            txtPass.Leave += delegate { SaveFields(); };
+            txtPass.SetBounds(vx, RowY(1) + Ui.S(13), tw, Ui.S(20));
+            txtPass.Enter += delegate { rows.Invalidate(); };
+            txtPass.Leave += delegate { SaveFields(); rows.Invalidate(); };
             rows.Controls.Add(txtPass);
 
             eye = new Label();
@@ -243,6 +247,18 @@ namespace ModemHotspot
                     if (i > 0) using (Pen p = new Pen(Pal.Border)) g.DrawLine(p, Ui.S(18), RowY(i), rows.Width - Ui.S(18), RowY(i));
                 }
             bool locked = engine.Running || busy;
+            // WiFi name and password sit in visible input boxes
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            foreach (TextBox t in new TextBox[] { txtSsid, txtPass })
+            {
+                Rectangle box = new Rectangle(t.Left - Ui.S(10), t.Top - Ui.S(6), t.Width + Ui.S(18), t.Height + Ui.S(12));
+                using (System.Drawing.Drawing2D.GraphicsPath gp = Ui.Round(box, Ui.S(6)))
+                {
+                    using (SolidBrush b = new SolidBrush(t.Enabled ? Pal.Input : Pal.Card)) g.FillPath(b, gp);
+                    using (Pen p = new Pen(t.Focused ? Pal.Accent : Pal.Border)) g.DrawPath(p, gp);
+                }
+            }
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
             Ui.GlyphText(g, Glyph.Edit, 9f, locked ? Pal.Border : Pal.Sub,
                 new Rectangle(rows.Width - Ui.S(38), RowY(0) + Ui.S(9), Ui.S(26), Ui.S(26)));
         }
@@ -258,7 +274,13 @@ namespace ModemHotspot
             miSettings = new ToolStripMenuItem("Settings");
             miSettings.Click += delegate { ShowMain(); OpenSettings(); };
             miAbout = new ToolStripMenuItem("About");
-            miAbout.Click += delegate { ShowMain(); using (AboutForm f = new AboutForm(appIcon)) f.ShowDialog(this); };
+            miAbout.Click += delegate
+            {
+                if (aboutOpen) return;
+                aboutOpen = true;
+                try { using (AboutForm f = new AboutForm(appIcon)) { f.ShowInTaskbar = true; f.TopMost = true; f.ShowDialog(); } }
+                finally { aboutOpen = false; }
+            };
             miExit = new ToolStripMenuItem("Exit");
             miExit.Click += delegate { exiting = true; Close(); };
             trayMenu.Items.AddRange(new ToolStripItem[] { miOpen, miToggle, new ToolStripSeparator(), miSettings, miAbout, miExit });
@@ -273,9 +295,26 @@ namespace ModemHotspot
 
         void ShowMain()
         {
+            bool hidden = !Visible || WindowState == FormWindowState.Minimized;
+            if (hidden) Opacity = 0;   // painted first, then shown (no white flash in the dark theme)
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            if (hidden) { Update(); Refresh(); Opacity = 1; }
             Activate();
+        }
+
+        // Restoring from the taskbar: the same, painted before it is shown.
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0112 && ((int)m.WParam & 0xFFF0) == 0xF120 && WindowState == FormWindowState.Minimized)   // WM_SYSCOMMAND, SC_RESTORE
+            {
+                Opacity = 0;
+                base.WndProc(ref m);
+                Update(); Refresh();
+                Opacity = 1;
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         void ApplyTheme()
@@ -284,7 +323,7 @@ namespace ModemHotspot
             rows.BackColor = Pal.Card;
             foreach (TextBox t in new TextBox[] { txtSsid, txtPass })
             {
-                t.BackColor = Pal.Card;
+                t.BackColor = t.Enabled ? Pal.Input : Pal.Card;
                 t.ForeColor = t.Enabled ? Pal.Text : Pal.Sub;
             }
             eye.BackColor = Pal.Card;
@@ -300,6 +339,11 @@ namespace ModemHotspot
             bool run = engine.Running || demo;
             header.On = run;
             txtSsid.Enabled = txtPass.Enabled = btnSource.Enabled = !run && !busy;
+            foreach (TextBox tb in new TextBox[] { txtSsid, txtPass })
+            {
+                Color bc = tb.Enabled ? Pal.Input : Pal.Card;
+                if (tb.BackColor != bc) { tb.BackColor = bc; tb.ForeColor = tb.Enabled ? Pal.Text : Pal.Sub; rows.Invalidate(); }
+            }
             btnSource.Text = cfg.Modem.Length > 0 ? cfg.Modem : "Choose...";
             btnLimit.Text = cfg.DownKbps > 0 && cfg.DownKbps == cfg.UpKbps ? "\u2193\u2191 " + Ui.Limit(cfg.DownKbps)
                 : cfg.DownKbps > 0 || cfg.UpKbps > 0
@@ -425,11 +469,6 @@ namespace ModemHotspot
             {
                 cfg.DownKbps = v; cfg.UpKbps = v; cfg.Save(); PushRules(); RefreshState();
             });
-            m.Items.Add(new ToolStripSeparator());
-            ToolStripMenuItem more = new ToolStripMenuItem("Different download and upload limits...");
-            more.Click += delegate { OpenSettings(); };
-            m.Items.Add(more);
-            Ui.ThemeMenu(m);
             m.Show(btnLimit, new Point(btnLimit.Width - m.PreferredSize.Width, btnLimit.Height));
         }
 
@@ -781,7 +820,7 @@ namespace ModemHotspot
             header.Status = "Turning off...";
             header.Sub = "";
             header.Invalidate();
-            CountUsage(); usage.Save(); sites.Flush();
+            CountUsage(); usage.Save(); sites.Flush(true);
             using (ManualResetEvent done = new ManualResetEvent(false))
             {
                 ThreadPool.QueueUserWorkItem(delegate { try { engine.Stop(); } catch { } finally { try { done.Set(); } catch { } } });
@@ -889,7 +928,7 @@ namespace ModemHotspot
         {
             if (!demo) { try { SaveFields(); } catch { } }
             try { scanTimer.Stop(); rateTimer.Stop(); } catch { }
-            try { usage.Save(); sites.Flush(); } catch { }
+            try { usage.Save(); sites.Flush(true); } catch { }
             try { if (engine.Running) engine.Stop(); } catch { }
             try { tray.Visible = false; tray.Dispose(); } catch { }
             base.OnFormClosed(e);
