@@ -231,9 +231,20 @@ namespace ModemHotspot
             list.BlockClick += delegate(DevView d) { ToggleBlock(d); };
             list.MenuClick += delegate(DevView d, Point p) { DeviceMenu(d).Show(p); };
             Controls.Add(list);
+
+            // a click outside the WiFi name and password boxes leaves them (and saves)
+            foreach (Control c in new Control[] { this, header, rows, lblDevices, list, btnSource, btnLimit, eye })
+                c.MouseDown += delegate { if (txtSsid.Focused || txtPass.Focused) Unfocus(); };
         }
 
         int RowY(int i) { return Ui.S(4 + i * RowH); }
+
+        void Unfocus()
+        {
+            ActiveControl = null;
+            if (txtSsid.Focused || txtPass.Focused) header.Focus();
+            rows.Invalidate();
+        }
 
         void PaintRows(Graphics g)
         {
@@ -845,7 +856,7 @@ namespace ModemHotspot
                 if (f.ShowDialog(this) == DialogResult.OK)
                 {
                     Startup.Set(cfg.StartWithWindows);
-                    if (f.ThemeChanged) ApplyPalette();
+                    if (f.ThemeChanged) { ApplyPalette(); ApplyTheme(); }
                 }
                 cfg.Save();
                 PushRules();

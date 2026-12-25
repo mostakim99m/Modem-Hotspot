@@ -361,7 +361,23 @@ namespace ModemHotspot
     class Header : Painted
     {
         public string Status = "Hotspot is off", Sub = "";
-        public bool On, Busy;
+        public bool Busy;
+        bool on;
+        float pulse;                         // 0..1, the waves around the power button while on
+        readonly Timer waves = new Timer();
+
+        public bool On
+        {
+            get { return on; }
+            set { on = value; UpdateWaves(); }
+        }
+
+        void UpdateWaves()
+        {
+            bool run = on && !Busy;
+            if (run && !waves.Enabled) waves.Start();
+            else if (!run && waves.Enabled) { waves.Stop(); Invalidate(); }
+        }
         public event EventHandler PowerClick, GearClick, MinClick, CloseClick;
 
         Rectangle rPower, rGear, rMin, rClose;
@@ -379,6 +395,15 @@ namespace ModemHotspot
         {
             anim.Interval = 40;
             anim.Tick += delegate { spin = (spin + 12) % 360; Invalidate(rPower); };
+            waves.Interval = 40;
+            waves.Tick += delegate
+            {
+                Form f = FindForm();
+                if (f == null || !f.Visible || f.WindowState == FormWindowState.Minimized) return;
+                pulse = (pulse + 0.016f) % 1f;   // one wave every 2.5 s
+                Rectangle r = rPower; r.Inflate(Ui.S(20), Ui.S(20));
+                Invalidate(r);
+            };
         }
 
         public void SetBusy(bool b)
@@ -386,6 +411,7 @@ namespace ModemHotspot
             Busy = b;
             hover = -1; Cursor = Cursors.Default;   // the hand of the power button must not stay on while busy
             if (b) anim.Start(); else anim.Stop();
+            UpdateWaves();
             Invalidate();
         }
 
@@ -415,11 +441,25 @@ namespace ModemHotspot
             // power button
             Rectangle p = rPower;
             float pw = Ui.S(3);
+            if (On && !Busy)
+            {
+                // two soft waves spreading out from the button: the hotspot is sending
+                for (int k = 0; k < 2; k++)
+                {
+                    float ph = (pulse + k * 0.5f) % 1f;
+                    float grow = Ui.S(18) * ph;
+                    int alpha = (int)(110 * (1 - ph));
+                    using (Pen wp = new Pen(Color.FromArgb(alpha, Pal.HeadText), Ui.S(2)))
+                        g.DrawEllipse(wp, Inflate(p, grow - Ui.S(1)));
+                }
+            }
             using (Pen pen = new Pen(Color.FromArgb(On ? 255 : (hover == 3 ? 255 : 200), Pal.HeadText), pw))
             {
                 if (On)
                 {
-                    using (SolidBrush br = new SolidBrush(Pal.HeadText)) g.FillEllipse(br, p);
+                    // a light fill, not solid white (too bright in the dark theme)
+                    int a = hover == 3 ? 70 : 48;
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(a, 255, 255, 255))) g.FillEllipse(br, p);
                 }
                 else if (hover == 3)
                 {
@@ -432,7 +472,7 @@ namespace ModemHotspot
                 }
                 else g.DrawEllipse(pen, Inflate(p, -pw / 2));
             }
-            Ui.GlyphText(g, Glyph.Power, 22f, On ? Pal.Head : Pal.HeadText, p);
+            Ui.GlyphText(g, Glyph.Power, 22f, Pal.HeadText, p);
 
             int tx = p.Right + Ui.S(18);
             TextRenderer.DrawText(g, Status, fStatus, new Rectangle(tx, p.Y + Ui.S(8), Width - tx - Ui.S(10), Ui.S(32)),
@@ -492,7 +532,7 @@ namespace ModemHotspot
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { anim.Dispose(); fTitle.Dispose(); fStatus.Dispose(); fSub.Dispose(); }
+            if (disposing) { anim.Dispose(); waves.Dispose(); fTitle.Dispose(); fStatus.Dispose(); fSub.Dispose(); }
             base.Dispose(disposing);
         }
     }
