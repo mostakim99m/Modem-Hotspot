@@ -17,8 +17,10 @@ namespace ModemHotspot
     // back to ordinary DNS. DNS over HTTPS inside a browser cannot be seen this way.
     class DnsGuard
     {
-        IntPtr handle = WinDivert.Invalid, dotDrop = WinDivert.Invalid;
-        Thread thread;
+        IntPtr handle = WinDivert.Invalid, dotDrop = WinDivert.Invalid, outside = WinDivert.Invalid;
+        Thread thread, outsideThread;
+        string srcFilter;
+        readonly object dotLk = new object();
         volatile bool running;
         volatile HashSet<string> blockAds = new HashSet<string>(), blockSocial = new HashSet<string>();
         volatile bool logSites;
@@ -32,6 +34,26 @@ namespace ModemHotspot
             blockAds = ads ?? new HashSet<string>();
             blockSocial = social ?? new HashSet<string>();
             logSites = log;
+            if (running) SyncDot();
+        }
+
+        // DNS over TLS to an outside server (Android "Private DNS") is forwarded by Windows and never passes the
+        // main handle: it is dropped where it is forwarded (nothing reinjected), so the phone falls back to plain
+        // DNS - but only while ads or social networks are blocked. A phone with a fixed Private DNS name does not
+        // fall back and would lose all names, which is not worth it for the sites list alone.
+        void SyncDot()
+        {
+            lock (dotLk)
+            {
+                bool want = running && (blockAds.Count > 0 || blockSocial.Count > 0);
+                if (want && dotDrop == WinDivert.Invalid && srcFilter != null)
+                    dotDrop = WinDivert.WinDivertOpen("ip and " + srcFilter + " and tcp.DstPort == 853", WinDivert.LayerNetworkForward, 0, WinDivert.FlagDrop);
+                else if (!want && dotDrop != WinDivert.Invalid)
+                {
+                    try { WinDivert.WinDivertClose(dotDrop); } catch { }
+                    dotDrop = WinDivert.Invalid;
+                }
+            }
         }
 
         public string Start(string first, string last, string host)
@@ -43,9 +65,10 @@ namespace ModemHotspot
             {
                 handle = WinDivert.WinDivertOpen(filter, WinDivert.LayerNetwork, 500, 0);
                 if (handle == WinDivert.Invalid) return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ").";
-                // DNS over TLS to an outside server (Android "Private DNS") is forwarded by Windows and never
-                // passes the handle above: dropped where it is forwarded (nothing reinjected).
-                dotDrop = WinDivert.WinDivertOpen("ip and " + src + " and tcp.DstPort == 853", WinDivert.LayerNetworkForward, 0, WinDivert.FlagDrop);
+                srcFilter = src;
+                // plain DNS to an outside server (a DNS set by hand on the phone) is forwarded by Windows:
+                // copies are read for the sites list (it cannot be blocked from here)
+                outside = WinDivert.WinDivertOpen("ip and " + src + " and udp.DstPort == 53", WinDivert.LayerNetworkForward, 0, WinDivert.FlagSniff);
             }
             catch (DllNotFoundException) { return "WinDivert.dll was not found next to the program."; }
             catch (Exception ex) { return ex.Message; }
@@ -53,6 +76,13 @@ namespace ModemHotspot
             thread = new Thread(Loop);
             thread.IsBackground = true; thread.Name = "dns-guard";
             thread.Start();
+            if (outside != WinDivert.Invalid)
+            {
+                outsideThread = new Thread(OutsideLoop);
+                outsideThread.IsBackground = true; outsideThread.Name = "dns-outside";
+                outsideThread.Start();
+            }
+            SyncDot();
             return null;
         }
 
@@ -62,9 +92,11 @@ namespace ModemHotspot
             IntPtr h = handle;
             handle = WinDivert.Invalid;
             if (h != WinDivert.Invalid) { try { WinDivert.WinDivertShutdown(h, 3); WinDivert.WinDivertClose(h); } catch { } }
-            IntPtr d = dotDrop;
-            dotDrop = WinDivert.Invalid;
-            if (d != WinDivert.Invalid) { try { WinDivert.WinDivertClose(d); } catch { } }
+            SyncDot();   // running is false: closes it
+            IntPtr o = outside;
+            outside = WinDivert.Invalid;
+            if (o != WinDivert.Invalid) { try { WinDivert.WinDivertShutdown(o, 3); WinDivert.WinDivertClose(o); } catch { } }
+            if (outsideThread != null) { try { outsideThread.Join(1000); } catch { } outsideThread = null; }
             if (thread != null) { try { thread.Join(1000); } catch { } thread = null; }
         }
 
@@ -97,6 +129,26 @@ namespace ModemHotspot
                 WinDivert.WinDivertHelperCalcChecksums(buf, rlen, addr, 0);
                 WinDivert.WinDivertSend(h, buf, rlen, out sent, addr);
                 Interlocked.Increment(ref Blocked);
+            }
+        }
+
+        // Copies of DNS questions sent to outside servers: only written to the sites list.
+        void OutsideLoop()
+        {
+            IntPtr h = outside;
+            byte[] buf = new byte[0xFFFF];
+            byte[] addr = new byte[WinDivert.AddrSize];
+            uint len;
+            while (running)
+            {
+                if (!WinDivert.WinDivertRecv(h, buf, (uint)buf.Length, out len, addr)) { if (!running) break; continue; }
+                if (!logSites || Sites == null) continue;
+                int ihl = (buf[0] & 15) * 4;
+                if (len < 28 || (buf[0] >> 4) != 4 || ihl < 20 || buf[9] != 17) continue;
+                int qEnd;
+                string name = QueryName(buf, ihl + 8, (int)len, out qEnd);
+                if (name == null) continue;
+                Sites.Add(buf[12] + "." + buf[13] + "." + buf[14] + "." + buf[15], name, false);
             }
         }
 
