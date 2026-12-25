@@ -211,7 +211,7 @@ namespace ModemHotspot
             Controls.Add(chkBlocked);
 
             lv = Names.List(this, new Rectangle(x, Ui.S(54), w - 2 * x, Ui.S(380)),
-                "Time", 130, "Device", 160, "Site", 290, "", 60);
+                "Time", 142, "Device", 160, "Site", 280, "", 58);
 
             lblCount = new Label(); lblCount.AutoSize = true; lblCount.Tag = "sub"; lblCount.Location = new Point(x, Ui.S(442));
             Controls.Add(lblCount);
