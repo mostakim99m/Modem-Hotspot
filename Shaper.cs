@@ -180,6 +180,7 @@ namespace ModemHotspot
             public long Bps;            // limit in bits per second, 0 = none
             public double NextFree;     // time (s) when the next packet may leave
             public int Queued;          // bytes waiting in this lane
+            public double Tokens, LastFill;   // upload limit through ACKs (bytes the device may be told about)
         }
 
         class Device
@@ -227,7 +228,6 @@ namespace ModemHotspot
         // the device's own packets (remote address, port and protocol -> device).
         readonly object flowLk = new object();
         readonly Dictionary<ulong, uint> flows = new Dictionary<ulong, uint>();
-        readonly Dictionary<ulong, uint> acks = new Dictionary<ulong, uint>();   // last ACK number per connection (under lk)
         volatile bool wanPath, wanUpPath;
         long cWanUp, cWanUpMapped;
         long cUp, cDownLocal, cWan, cWanMapped, cFwd, cHeld, cDrop;   // packets seen per path (diagnostics log)
@@ -322,7 +322,7 @@ namespace ModemHotspot
             foreach (Thread t in threads) { try { t.Join(1500); } catch { } }
             foreach (IntPtr h in handles) { try { WinDivert.WinDivertClose(h); } catch { } }
             handles.Clear(); threads.Clear();
-            lock (lk) { heap.Clear(); devices.Clear(); acks.Clear(); }
+            lock (lk) { heap.Clear(); devices.Clear(); conns.Clear(); behind.Clear(); }
             if (was) timeEndPeriod(1);
         }
 
@@ -546,23 +546,23 @@ namespace ModemHotspot
                     if (wanPath) return 0;                   // downloads are limited at the internet adapter
                 }
             }
-            // Uploads: Windows sends the devices' shared packets out without passing the network layer, so
-            // they cannot be held. They are paced through the ACKs that come back instead: each ACK frees
-            // as many bytes as it acknowledges, so holding ACKs to the upload rate holds the device to it.
-            int ackDelta = 0, payload = len;
-            ulong ackKey = 0; uint ackNo = 0;
+            // Uploads: Windows sends the devices' shared packets out below the network layer, so they cannot
+            // be held. The ACKs coming back are limited instead: a device only learns that its data arrived
+            // at the upload rate (the ACK number is lowered to what the rate allows, the rest is sent later
+            // by SendLoop), so its TCP cannot send faster than that.
+            int payload = len, tcpOff = -1, tcpFlags = 0;
+            uint ackNo = 0;
+            ulong ackKey = 0;
             if (path == 1 && buf[off + 9] == 6)
             {
                 int ihl = (buf[off] & 15) * 4;
                 if (ihl + 20 <= len)
                 {
-                    int t = off + ihl;
-                    payload = len - ihl - ((buf[t + 12] >> 4) * 4);
-                    if ((buf[t + 13] & 0x10) != 0)
-                    {
-                        ackNo = ToUint(buf, t + 8);
-                        ackKey = ((ulong)src << 32) | ((ulong)((buf[t] << 8) | buf[t + 1]) << 16) | (uint)((buf[t + 2] << 8) | buf[t + 3]);
-                    }
+                    tcpOff = off + ihl;
+                    payload = len - ihl - ((buf[tcpOff + 12] >> 4) * 4);
+                    tcpFlags = buf[tcpOff + 13];
+                    ackNo = ToUint(buf, tcpOff + 8);
+                    ackKey = ((ulong)src << 32) | ((ulong)((buf[tcpOff] << 8) | buf[tcpOff + 1]) << 16) | (uint)((buf[tcpOff + 2] << 8) | buf[tcpOff + 3]);
                 }
             }
             lock (lk)
@@ -573,16 +573,9 @@ namespace ModemHotspot
                     d = new Device(); d.Ip = ip; Configure(d); devices[ip] = d;
                 }
                 if (d.Blocked) { if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++; return 2; }
-                if (ackKey != 0)
+                if (tcpOff >= 0 && (tcpFlags & 0x10) != 0)
                 {
-                    uint last;
-                    if (acks.TryGetValue(ackKey, out last))
-                    {
-                        uint delta = ackNo - last;
-                        if (delta > 0 && delta < 16u * 1024 * 1024) ackDelta = (int)delta;
-                        else if (delta != 0) acks[ackKey] = ackNo;   // old or out of order: just follow
-                    }
-                    else { if (acks.Count > 100000) acks.Clear(); acks[ackKey] = ackNo; }
+                    if (!AckLimit(d, h, buf, off, len, tcpOff, tcpFlags, ackNo, ackKey, payload, addrs, addrOff)) { cHeld++; return 2; }
                 }
                 double now = Now, due = now;
                 Lane lane = up ? d.Up : d.Down, heldLane = null;
@@ -601,28 +594,6 @@ namespace ModemHotspot
                     lane.NextFree = dd + len * 8.0 / lane.Bps;
                     if (dd > due) { due = dd; heldLane = lane; }
                 }
-                // the upload bytes this ACK acknowledges
-                if (ackDelta > 0)
-                {
-                    Lane ul = d.Up;
-                    if (ul.Bps > 0)
-                    {
-                        if (ul.NextFree < now - Burst) ul.NextFree = now - Burst;
-                        double du = Math.Max(now, ul.NextFree);
-                        if (du - now > MaxDelay * 4)
-                        {
-                            // far too much in flight: drop a bare ACK (a later one covers it), keep a data packet's
-                            if (payload <= 0) { d.Stats.DroppedUp++; cDrop++; return 2; }
-                        }
-                        else
-                        {
-                            ul.NextFree = du + ackDelta * 8.0 / ul.Bps;
-                            if (du > due) { due = du; heldLane = ul; heldLen = 0; }
-                        }
-                    }
-                    acks[ackKey] = ackNo;
-                    d.Stats.BytesUp += ackDelta;
-                }
                 if (up) d.Stats.BytesUp += len; else d.Stats.BytesDown += len;
                 if (heldLane == null || due <= now) return 0;
                 Held x = new Held();
@@ -635,6 +606,117 @@ namespace ModemHotspot
                 Push(x);
                 return 1;
             }
+        }
+
+        // ---------- upload limit through ACKs ----------
+        class Conn
+        {
+            public uint Sent, Real;          // ACK number given to the device / sent by the server
+            public byte[] Tpl; public int TplLen; public byte[] Addr; public IntPtr H;   // last bare ACK
+            public Device Dev;
+        }
+        readonly Dictionary<ulong, Conn> conns = new Dictionary<ulong, Conn>();   // under lk
+        readonly HashSet<ulong> behind = new HashSet<ulong>();                     // conns with Real != Sent
+
+        static bool After(uint a, uint b) { return (int)(a - b) > 0; }
+
+        void Fill(Lane l, double now)
+        {
+            double cap = Math.Max(4500, l.Bps / 8.0 * 0.05);
+            if (l.LastFill <= 0) { l.LastFill = now; l.Tokens = cap; return; }
+            l.Tokens = Math.Min(cap, l.Tokens + (now - l.LastFill) * l.Bps / 8.0);
+            l.LastFill = now;
+        }
+
+        // Sets the ACK number of a TCP packet, keeping the checksum right (RFC 1624).
+        static void SetAck(byte[] b, int t, uint ack)
+        {
+            int sum = ~((b[t + 16] << 8) | b[t + 17]) & 0xFFFF;
+            for (int k = 0; k < 2; k++)
+            {
+                int o = t + 8 + k * 2;
+                int oldW = (b[o] << 8) | b[o + 1];
+                int newW = (int)((ack >> (16 - k * 16)) & 0xFFFF);
+                sum += (~oldW & 0xFFFF) + newW;
+            }
+            while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+            sum = ~sum & 0xFFFF;
+            b[t + 16] = (byte)(sum >> 8); b[t + 17] = (byte)sum;
+            b[t + 8] = (byte)(ack >> 24); b[t + 9] = (byte)(ack >> 16); b[t + 10] = (byte)(ack >> 8); b[t + 11] = (byte)ack;
+        }
+
+        // Returns false when the packet is dropped (a bare ACK whose news is sent later). Called under lk.
+        bool AckLimit(Device d, IntPtr h, byte[] buf, int off, int len, int t, int flags, uint ack, ulong key, int payload, byte[] addrs, int addrOff)
+        {
+            Conn c;
+            if ((flags & 0x06) != 0 || d.Up.Bps <= 0)
+            {
+                // SYN/RST, or no upload limit: follow the connection, count, pass unchanged
+                if (conns.TryGetValue(key, out c))
+                {
+                    if (After(ack, c.Real)) { d.Stats.BytesUp += ack - c.Real; c.Real = ack; }
+                    c.Sent = c.Real; behind.Remove(key);
+                    if ((flags & 0x04) != 0) conns.Remove(key);
+                }
+                else if ((flags & 0x04) == 0) { if (conns.Count > 50000) { conns.Clear(); behind.Clear(); } c = new Conn(); c.Sent = c.Real = ack; c.Dev = d; conns[key] = c; }
+                return true;
+            }
+            if (!conns.TryGetValue(key, out c))
+            {
+                if (conns.Count > 50000) { conns.Clear(); behind.Clear(); }
+                c = new Conn(); c.Sent = c.Real = ack; c.Dev = d; conns[key] = c;
+                return true;
+            }
+            if (After(ack, c.Real)) c.Real = ack;
+            double now = Now;
+            Fill(d.Up, now);
+            uint want = c.Real - c.Sent;
+            uint take = (uint)Math.Min((double)want, Math.Max(0, d.Up.Tokens));
+            c.Sent += take; d.Up.Tokens -= take; d.Stats.BytesUp += take;
+            bool fin = (flags & 0x01) != 0;
+            if (c.Sent != c.Real) behind.Add(key); else behind.Remove(key);
+            if (payload <= 0 && !fin)
+            {
+                // keep the newest bare ACK as the model for the ones sent later
+                if (c.Tpl == null || c.Tpl.Length < len) c.Tpl = new byte[Math.Max(len, 80)];
+                Buffer.BlockCopy(buf, off, c.Tpl, 0, len); c.TplLen = len; c.H = h;
+                if (c.Addr == null) c.Addr = new byte[WinDivert.AddrSize];
+                Buffer.BlockCopy(addrs, addrOff, c.Addr, 0, WinDivert.AddrSize);
+                if (take == 0 && want != 0) return false;            // nothing new for the device yet
+            }
+            if (ack != c.Sent && After(ack, c.Sent)) SetAck(buf, t, c.Sent);
+            if (fin) { conns.Remove(key); behind.Remove(key); }
+            return true;
+        }
+
+        // Sends the ACK news the upload rate allows by now. Called under lk; returns packets to send.
+        void PumpAcks(List<Held> outList)
+        {
+            if (behind.Count == 0) return;
+            double now = Now;
+            List<ulong> done = null;
+            foreach (ulong key in behind)
+            {
+                Conn c;
+                if (!conns.TryGetValue(key, out c) || c.Tpl == null || c.Dev.Up.Bps <= 0)
+                {
+                    if (c != null && c.Dev.Up.Bps <= 0) c.Sent = c.Real;
+                    (done ?? (done = new List<ulong>())).Add(key); continue;
+                }
+                Fill(c.Dev.Up, now);
+                uint want = c.Real - c.Sent;
+                double tk = c.Dev.Up.Tokens;
+                if (tk < Math.Min(want, 1400u)) continue;           // wait for at least a segment's worth
+                uint take = (uint)Math.Min((double)want, tk);
+                c.Sent += take; c.Dev.Up.Tokens -= take; c.Dev.Stats.BytesUp += take;
+                Held x = new Held();
+                x.Data = new byte[c.TplLen]; Buffer.BlockCopy(c.Tpl, 0, x.Data, 0, c.TplLen); x.Len = c.TplLen;
+                SetAck(x.Data, (x.Data[0] & 15) * 4, c.Sent);
+                x.Addr = c.Addr; x.Handle = c.H;
+                outList.Add(x);
+                if (c.Sent == c.Real) (done ?? (done = new List<ulong>())).Add(key);
+            }
+            if (done != null) foreach (ulong k in done) behind.Remove(k);
         }
 
         void SendLoop()
@@ -653,9 +735,12 @@ namespace ModemHotspot
                         ready.Add(x);
                     }
                     if (heap.Count > 0) wait = Math.Max(1, Math.Min(50, (int)((heap[0].Due - now) * 1000)));
+                    PumpAcks(ready);
+                    if (behind.Count > 0) wait = Math.Min(wait, 5);
                 }
                 foreach (Held x in ready)
                 {
+                    if (x.Data == null) continue;
                     uint sent;
                     WinDivert.WinDivertSend(x.Handle, x.Data, (uint)x.Len, out sent, x.Addr);
                 }

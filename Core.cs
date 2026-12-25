@@ -367,6 +367,7 @@ $ErrorActionPreference='SilentlyContinue'
 # Windows Mobile Hotspot first (it rides on sharing): the service is killed on stop, so its own clean-up never runs.
 if($Mode -eq 'mobile'){
   try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
     $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
     $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
