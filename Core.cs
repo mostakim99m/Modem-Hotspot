@@ -487,6 +487,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             }
             Log("Started.");
             Running = true;
+            shareFrom = modem;
             StartTtlRepair(modem);
             return null;
         }
@@ -514,6 +515,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
 
         // ---------- replies with TTL 1 (see TtlRepair in Shaper.cs) ----------
         public readonly TtlRepair TtlFix = new TtlRepair();
+        string shareFrom;   // the internet adapter of the running hotspot
 
         void StartTtlRepair(string modem)
         {
@@ -574,7 +576,20 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             if (ip == null) { ShaperError = "Hotspot network address not found."; return ShaperError; }
             byte[] b = ip.GetAddressBytes();
             string pre = b[0] + "." + b[1] + "." + b[2] + ".";
-            ShaperError = Shaper.Start(pre + "1", pre + "254", ip.ToString());
+            int wanIdx = 0; string wanIp = null;
+            try
+            {
+                foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+                    if (n.Name == shareFrom)
+                    {
+                        IPAddress a = GetIPv4(n);
+                        if (a != null) { wanIp = a.ToString(); wanIdx = n.GetIPProperties().GetIPv4Properties().Index; }
+                        break;
+                    }
+            }
+            catch { }
+            ShaperError = Shaper.Start(pre + "1", pre + "254", ip.ToString(), wanIdx, wanIp);
+            Log(ShaperError == null ? "Speed limiter: on" + (wanIdx > 0 ? " (downloads at " + shareFrom + ")" : "") : "Speed limiter: failed - " + ShaperError);
             return ShaperError;
         }
 

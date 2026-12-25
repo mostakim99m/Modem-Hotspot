@@ -120,7 +120,6 @@ namespace ModemHotspot
             y = Ui.S(4);
             y = Head("Saved devices", x, y);
             Note("Devices you blocked, renamed or gave their own limit.", x, ref y, cw);
-            y -= Ui.S(14);
             lstDevices = new ListBox();
             lstDevices.SetBounds(x, y, cw, Ui.S(150));
             lstDevices.IntegralHeight = false;
@@ -150,7 +149,7 @@ namespace ModemHotspot
             diag.LinkClicked += delegate
             {
                 if (System.IO.File.Exists(HotspotEngine.LogPath)) System.Diagnostics.Process.Start("notepad.exe", "\"" + HotspotEngine.LogPath + "\"");
-                else MessageBox.Show(this, "No log yet. Turn the hotspot on once.", AppInfo.Name);
+                else MessageForm.Tell(this, "No log yet. Turn the hotspot on once.");
             };
             Controls.Add(diag);
 

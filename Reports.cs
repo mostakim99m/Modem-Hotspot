@@ -105,7 +105,7 @@ namespace ModemHotspot
             reset.SetBounds(x, ClientSize.Height - Ui.S(46), Ui.S(130), Ui.S(32));
             reset.Click += delegate
             {
-                if (MessageBox.Show(this, "Delete all saved data-use statistics?", AppInfo.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                if (!MessageForm.Ask(this, "Delete all saved data-use statistics?", "Reset")) return;
                 usage.Clear(); Fill();
             };
             Button close = new Button(); close.Text = "Close"; close.Tag = "primary"; close.DialogResult = DialogResult.OK;
@@ -206,7 +206,7 @@ namespace ModemHotspot
             clear.SetBounds(x + Ui.S(98), ClientSize.Height - Ui.S(46), Ui.S(90), Ui.S(32));
             clear.Click += delegate
             {
-                if (MessageBox.Show(this, "Delete the list of sites visited?", AppInfo.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                if (!MessageForm.Ask(this, "Delete the list of sites visited?", "Clear")) return;
                 SiteLog.Clear(); Reload();
             };
             Button close = new Button(); close.Text = "Close"; close.Tag = "primary"; close.DialogResult = DialogResult.OK;

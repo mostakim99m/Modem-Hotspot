@@ -482,8 +482,7 @@ namespace ModemHotspot
         void ToggleBlock(DevView d)
         {
             DeviceRule r = cfg.Rule(d.Mac);
-            if (!r.Blocked && MessageBox.Show(this, "Block internet for " + d.Name + "?\nIt stays connected but cannot use the internet until you unblock it.",
-                    AppInfo.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (!r.Blocked && !MessageForm.Ask(this, "Block internet for " + d.Name + "?\nIt stays connected but cannot use the internet until you unblock it.", "Block")) return;
             r.Blocked = !r.Blocked;
             cfg.Save(); PushRules(); FillList();
         }
@@ -693,18 +692,20 @@ namespace ModemHotspot
         // Adds what each device used since the last second to the day's statistics.
         void CountUsage()
         {
-            if (!cfg.CountUsage) return;
-            foreach (KeyValuePair<string, DeviceStats> kv in stats)
-            {
-                string mac;
-                if (!ipToMac.TryGetValue(kv.Key, out mac)) continue;   // counted once the device is known
-                long[] last;
-                long d = kv.Value.BytesDown, u = kv.Value.BytesUp;
-                if (lastSnap.TryGetValue(kv.Key, out last) && d >= last[0] && u >= last[1]) { d -= last[0]; u -= last[1]; }
-                lastSnap[kv.Key] = new long[] { kv.Value.BytesDown, kv.Value.BytesUp };
-                usage.Add(mac, d, u);
-            }
+            if (cfg.CountUsage)
+                foreach (KeyValuePair<string, DeviceStats> kv in stats)
+                {
+                    string mac;
+                    if (!ipToMac.TryGetValue(kv.Key, out mac)) continue;   // counted once the device is known
+                    long[] last;
+                    long d = kv.Value.BytesDown, u = kv.Value.BytesUp;
+                    if (lastSnap.TryGetValue(kv.Key, out last) && d >= last[0] && u >= last[1]) { d -= last[0]; u -= last[1]; }
+                    lastSnap[kv.Key] = new long[] { kv.Value.BytesDown, kv.Value.BytesUp };
+                    usage.Add(mac, d, u);
+                }
             if (++saveTick % 30 == 0) usage.Save();
+            // what the limiter sees, for the diagnostics log: every 30 s for the first 10 minutes
+            if (saveTick % 30 == 0 && saveTick <= 600 && engine.Shaper.Running) engine.Log("Limiter: " + engine.Shaper.Probe());
         }
 
         // ---------- start / stop ----------
@@ -755,7 +756,7 @@ namespace ModemHotspot
             clients = new List<ClientInfo>();
             stats = new Dictionary<string, DeviceStats>();
             onlineSet.Clear();
-            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear();
+            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear(); saveTick = 0;
             lastActive = DateTime.Now; lastBytes = 0;
             PushRules();
             engine.Log(NeedShaper()

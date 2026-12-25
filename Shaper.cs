@@ -15,6 +15,8 @@ namespace ModemHotspot
     static class WinDivert
     {
         public const int LayerNetwork = 0;
+        public const int LayerNetworkForward = 1;
+        public const ulong FlagSniff = 1;
         public const int LayerForward = 1;
         public const int AddrSize = 80;   // sizeof(WINDIVERT_ADDRESS)
 
@@ -219,6 +221,14 @@ namespace ModemHotspot
         readonly HashSet<uint> blocked = new HashSet<uint>();
         double lastRateAt;
 
+        // Downloads are taken where they surely pass this PC: arriving on the internet adapter for this
+        // PC's address, before ICS hands them to the device. Which device a reply is for is learnt from
+        // the device's own packets (remote address, port and protocol -> device).
+        readonly object flowLk = new object();
+        readonly Dictionary<ulong, uint> flows = new Dictionary<ulong, uint>();
+        volatile bool wanPath;
+        long cUp, cDownLocal, cWan, cWanMapped, cFwd;   // packets seen per path (diagnostics log)
+
         [DllImport("winmm.dll")] static extern int timeBeginPeriod(int ms);
         [DllImport("winmm.dll")] static extern int timeEndPeriod(int ms);
 
@@ -236,9 +246,14 @@ namespace ModemHotspot
 
         // Starts shaping the devices of first..last (host = this PC's address there).
         // Returns null on success, otherwise an error message.
-        public string Start(string first, string last, string host)
+        public string Start(string first, string last, string host) { return Start(first, last, host, 0, null); }
+
+        public string Start(string first, string last, string host, int wanIdx, string wanIp)
         {
             Stop();
+            lock (flowLk) flows.Clear();
+            cUp = cDownLocal = cWan = cWanMapped = cFwd = 0;
+            List<int> paths = new List<int>();
             netFirst = ToUint(first); netLast = ToUint(last); hostIp = ToUint(host);
             string range = "{0} >= " + first + " and {0} <= " + last + " and {0} != " + host;
             string client = "((" + string.Format(range, "ip.SrcAddr") + ") or (" + string.Format(range, "ip.DstAddr") + "))";
@@ -255,7 +270,24 @@ namespace ModemHotspot
                 // Same as TtlRepair: no long waits in the driver's own queue (default 2 s).
                 WinDivert.WinDivertSetParam(h, WinDivert.ParamQueueLength, 16384);
                 WinDivert.WinDivertSetParam(h, WinDivert.ParamQueueTime, 200);
-                handles.Add(h);
+                handles.Add(h); paths.Add(0);
+                if (wanIdx > 0 && !string.IsNullOrEmpty(wanIp))
+                {
+                    // downloads for the devices (after the TTL repair, which has a higher priority)
+                    IntPtr w = WinDivert.WinDivertOpen("inbound and ip and ifIdx == " + wanIdx + " and ip.DstAddr == " + wanIp + " and (tcp or udp)",
+                        WinDivert.LayerNetwork, -10, 0);
+                    if (w != WinDivert.Invalid)
+                    {
+                        WinDivert.WinDivertSetParam(w, WinDivert.ParamQueueLength, 16384);
+                        WinDivert.WinDivertSetParam(w, WinDivert.ParamQueueSize, 32u * 1024 * 1024);
+                        WinDivert.WinDivertSetParam(w, WinDivert.ParamQueueTime, 200);
+                        handles.Add(w); paths.Add(1); wanPath = true;
+                    }
+                    // the devices' packets as Windows forwards them: only watched (sniff), never held,
+                    // to learn which device talks to which server
+                    IntPtr f = WinDivert.WinDivertOpen("ip and " + string.Format(range, "ip.SrcAddr"), WinDivert.LayerNetworkForward, 0, WinDivert.FlagSniff);
+                    if (f != WinDivert.Invalid) { handles.Add(f); paths.Add(2); }
+                }
             }
             catch (DllNotFoundException) { Stop(); return "WinDivert.dll was not found next to the program."; }
             catch (BadImageFormatException) { Stop(); return "WinDivert does not match this Windows (64-bit Windows on x64 is needed)."; }
@@ -263,10 +295,11 @@ namespace ModemHotspot
 
             running = true;
             timeBeginPeriod(1);
-            foreach (IntPtr h in handles)
+            for (int i = 0; i < handles.Count; i++)
             {
-                IntPtr hh = h;
-                Thread t = new Thread(delegate() { RecvLoop(hh); });
+                IntPtr hh = handles[i];
+                int path = paths[i];
+                Thread t = new Thread(delegate() { RecvLoop(hh, path); });
                 t.IsBackground = true; t.Priority = ThreadPriority.AboveNormal; t.Name = "shaper-recv";
                 threads.Add(t); t.Start();
             }
@@ -278,6 +311,7 @@ namespace ModemHotspot
 
         public void Stop()
         {
+            wanPath = false;
             bool was = running;
             running = false;
             foreach (IntPtr h in handles) { try { WinDivert.WinDivertShutdown(h, 3); } catch { } }
@@ -360,7 +394,41 @@ namespace ModemHotspot
         // ---------- packet path ----------
         // Packets are taken in batches (up to 255 per call); the ones that may pass now go back in one
         // batch as well. One call per packet falls behind at full speed and shows up as latency.
-        void RecvLoop(IntPtr h)
+        // Packets seen on each path so far (for the diagnostics log).
+        public string Probe()
+        {
+            int n; lock (flowLk) n = flows.Count;
+            return "device packets " + Interlocked.Read(ref cUp) + ", replies at the internet adapter " + Interlocked.Read(ref cWan) +
+                " (" + Interlocked.Read(ref cWanMapped) + " matched to a device), replies after sharing " + Interlocked.Read(ref cDownLocal) +
+                ", forwarded " + Interlocked.Read(ref cFwd) + ", connections known " + n + (wanPath ? "" : " (no internet-adapter path)");
+        }
+
+        static ulong FlowKey(int proto, uint ip, int port) { return ((ulong)proto << 48) | ((ulong)ip << 16) | (uint)port; }
+
+        // Remembers "device talks to server:port" from a device's packet.
+        void Learn(byte[] b, int off, int len, uint client)
+        {
+            int ihl = (b[off] & 15) * 4, proto = b[off + 9];
+            if ((proto != 6 && proto != 17) || ihl + 4 > len) return;
+            ulong key = FlowKey(proto, ToUint(b, off + 16), (b[off + ihl + 2] << 8) | b[off + ihl + 3]);
+            lock (flowLk)
+            {
+                if (flows.Count > 200000) flows.Clear();
+                flows[key] = client;
+            }
+        }
+
+        // The device a reply (arriving for this PC's address) is for, or 0.
+        uint DeviceOf(byte[] b, int off, int len)
+        {
+            int ihl = (b[off] & 15) * 4, proto = b[off + 9];
+            if ((proto != 6 && proto != 17) || ihl + 4 > len) return 0;
+            ulong key = FlowKey(proto, ToUint(b, off + 12), (b[off + ihl] << 8) | b[off + ihl + 1]);
+            uint c;
+            lock (flowLk) return flows.TryGetValue(key, out c) ? c : 0;
+        }
+
+        void RecvLoop(IntPtr h, int path)
         {
             const int A = WinDivert.AddrSize;
             byte[] buf = new byte[WinDivert.BatchMax * 1600 + 0x10000];
@@ -382,7 +450,7 @@ namespace ModemHotspot
                 {
                     int plen = (buf[off] >> 4) == 4 ? (buf[off + 2] << 8) | buf[off + 3] : (int)len - off;
                     if (plen < 20 || off + plen > len) plen = (int)len - off;
-                    int v = Classify(h, buf, off, plen, addr, i * A);   // 0 pass, 1 held, 2 dropped
+                    int v = path == 2 ? Watch(buf, off, plen) : Classify(h, buf, off, plen, addr, i * A, path);   // 0 pass, 1 held, 2 dropped
                     if (v == 0)
                     {
                         Buffer.BlockCopy(buf, off, outBuf, outLen, plen);
@@ -392,19 +460,51 @@ namespace ModemHotspot
                     else if (v == 1) held = true;
                     off += plen;
                 }
-                if (outN > 0) WinDivert.WinDivertSendEx(h, outBuf, (uint)outLen, out sent, 0, outAddr, (uint)(outN * A), IntPtr.Zero);
+                if (outN > 0 && path != 2) WinDivert.WinDivertSendEx(h, outBuf, (uint)outLen, out sent, 0, outAddr, (uint)(outN * A), IntPtr.Zero);
                 if (held) wake.Set();
             }
         }
 
+        // Forwarded device packets (sniffed copies): only learnt from.
+        int Watch(byte[] buf, int off, int len)
+        {
+            if (len >= 20 && (buf[off] >> 4) == 4)
+            {
+                Interlocked.Increment(ref cFwd);
+                uint src = ToUint(buf, off + 12);
+                if (src >= netFirst && src <= netLast && src != hostIp) Learn(buf, off, len, src);
+            }
+            return 2;
+        }
+
         // Decides one packet: 0 = send on now, 1 = held back by the speed limit, 2 = dropped.
-        int Classify(IntPtr h, byte[] buf, int off, int len, byte[] addrs, int addrOff)
+        // path 0: packets of the hotspot network; path 1: replies arriving on the internet adapter.
+        int Classify(IntPtr h, byte[] buf, int off, int len, byte[] addrs, int addrOff, int path)
         {
             if (len < 20 || (buf[off] >> 4) != 4) return 0;
             uint src = ToUint(buf, off + 12), dst = ToUint(buf, off + 16);
-            bool up = src >= netFirst && src <= netLast && src != hostIp;
-            uint ip = up ? src : dst;
-            if (!up && !(dst >= netFirst && dst <= netLast && dst != hostIp)) return 0;
+            bool up;
+            uint ip;
+            if (path == 1)
+            {
+                Interlocked.Increment(ref cWan);
+                ip = DeviceOf(buf, off, len);
+                if (ip == 0) return 0;                       // this PC's own traffic
+                Interlocked.Increment(ref cWanMapped);
+                up = false;
+            }
+            else
+            {
+                up = src >= netFirst && src <= netLast && src != hostIp;
+                ip = up ? src : dst;
+                if (!up && !(dst >= netFirst && dst <= netLast && dst != hostIp)) return 0;
+                if (up) { Interlocked.Increment(ref cUp); Learn(buf, off, len, src); }
+                else
+                {
+                    Interlocked.Increment(ref cDownLocal);
+                    if (wanPath) return 0;                   // downloads are limited at the internet adapter
+                }
+            }
             lock (lk)
             {
                 Device d;

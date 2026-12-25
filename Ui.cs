@@ -634,6 +634,44 @@ namespace ModemHotspot
         }
     }
 
+    // Question or message in the app's theme (instead of MessageBox, which is always light).
+    class MessageForm : ThemedForm
+    {
+        MessageForm(string text, string yes, string no)
+        {
+            Text = AppInfo.Name;
+            int w = Ui.S(380), x = Ui.S(18);
+            Label l = new Label(); l.Text = text; l.Location = new Point(x, Ui.S(18));
+            l.MaximumSize = new Size(w - 2 * x, 0); l.AutoSize = true;
+            Controls.Add(l);
+            Size need = l.GetPreferredSize(new Size(w - 2 * x, 0));
+            int by = Ui.S(18) + need.Height + Ui.S(22);
+            ClientSize = new Size(w, by + Ui.S(48));
+            Button ok = new Button(); ok.Text = yes; ok.Tag = "primary"; ok.DialogResult = DialogResult.OK;
+            Controls.Add(ok);
+            if (no != null)
+            {
+                Button cancel = new Button(); cancel.Text = no; cancel.DialogResult = DialogResult.Cancel;
+                cancel.SetBounds(w - x - Ui.S(84), by, Ui.S(84), Ui.S(30));
+                ok.SetBounds(w - x - Ui.S(84) - Ui.S(92), by, Ui.S(84), Ui.S(30));
+                Controls.Add(cancel); CancelButton = cancel;
+            }
+            else { ok.SetBounds(w - x - Ui.S(84), by, Ui.S(84), Ui.S(30)); CancelButton = ok; }
+            AcceptButton = ok;
+            Style(this);
+        }
+
+        public static bool Ask(IWin32Window owner, string text, string yes)
+        {
+            using (MessageForm f = new MessageForm(text, yes, "Cancel")) return f.ShowDialog(owner) == DialogResult.OK;
+        }
+
+        public static void Tell(IWin32Window owner, string text)
+        {
+            using (MessageForm f = new MessageForm(text, "OK", null)) f.ShowDialog(owner);
+        }
+    }
+
     class PromptForm : ThemedForm
     {
         readonly TextBox box;
