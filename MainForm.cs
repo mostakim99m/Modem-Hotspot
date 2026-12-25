@@ -819,7 +819,7 @@ namespace ModemHotspot
             Application.DoEvents();
 
             string err = engine.Start(cfg.Ssid, cfg.Pass, cfg.Modem, cfg.Mode == 1, delegate { Application.DoEvents(); });
-            if (err != null) { Fail("Could not turn on: " + err); return; }
+            if (err != null) { Fail(ShortError(err)); return; }
 
             engine.ShaperError = null;
             clients = new List<ClientInfo>();
@@ -834,6 +834,24 @@ namespace ModemHotspot
             scanTimer.Start(); rateTimer.Start();
             ScanTick();
             if (!Visible) tray.ShowBalloonTip(2500, AppInfo.Name, "Hotspot '" + cfg.Ssid + "' is on.", ToolTipIcon.Info);
+        }
+
+        // At most two lines under the status (the whole message is in the diagnostics log).
+        static string ShortError(string err)
+        {
+            string e = err ?? "";
+            if (e.IndexOf("DeviceOff", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "Could not turn on: Wi-Fi is off. Turn it on, or use Wi-Fi Direct.";
+            if (e.IndexOf("connection profile", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "Could not turn on: the internet source is not connected.";
+            if (e.IndexOf("Wi-Fi Direct virtual adapter not found", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "Could not turn on: no Wi-Fi Direct adapter found.";
+            if (e.IndexOf("Mobile Hotspot could not start", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "Could not turn on: Mobile Hotspot failed. Try Wi-Fi Direct.";
+            int dot = e.IndexOf(". ");
+            if (dot > 0) e = e.Substring(0, dot + 1);
+            if (e.Length > 56) e = e.Substring(0, 55).TrimEnd() + "\u2026";
+            return "Could not turn on: " + e;
         }
 
         void Fail(string msg)

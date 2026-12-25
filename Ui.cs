@@ -487,7 +487,8 @@ namespace ModemHotspot
             int tx = p.Right + Ui.S(18);
             TextRenderer.DrawText(g, Status, fStatus, new Rectangle(tx, p.Y + Ui.S(8), Width - tx - Ui.S(10), Ui.S(32)),
                 Pal.HeadText, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-            TextRenderer.DrawText(g, Sub, fSub, new Rectangle(tx, p.Y + Ui.S(42), Width - tx - Ui.S(10), Ui.S(40)),
+            int twoLines = TextRenderer.MeasureText(g, "Ag\nAg", fSub, new Size(1000, 1000), TextFormatFlags.NoPadding).Height;
+            TextRenderer.DrawText(g, Sub, fSub, new Rectangle(tx, p.Y + Ui.S(42), Width - tx - Ui.S(10), twoLines),
                 Pal.HeadSub, TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
         }
 
