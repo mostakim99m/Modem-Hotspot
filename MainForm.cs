@@ -968,8 +968,24 @@ namespace ModemHotspot
                 }
                 return;
             }
+            // Exit while the hotspot is on: show it turning off (same as the power button), then close.
+            if (engine.Running && !demo)
+            {
+                if (stopping) { e.Cancel = true; return; }   // a second Exit while turning off
+                stopping = true;
+                busy = true;
+                header.Reverse = true;
+                header.SetBusy(true);
+                miToggle.Enabled = miExit.Enabled = false;
+                try { tray.Text = AppInfo.Name + " - turning off..."; } catch { }
+                try { DoStop(); } catch { }
+                header.SetBusy(false);
+                busy = false;
+            }
             base.OnFormClosing(e);
         }
+
+        bool stopping;
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
