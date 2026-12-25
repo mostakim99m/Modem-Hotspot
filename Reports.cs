@@ -41,7 +41,7 @@ namespace ModemHotspot
                 using (Pen p = new Pen(Pal.Border))
                 {
                     e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
-                    if (e.ColumnIndex < lv.Columns.Count - 1) using (Pen gp = new Pen(Pal.Grid)) e.Graphics.DrawLine(gp, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom);
+                    if (e.ColumnIndex < lv.Columns.Count - 1) using (Pen gp = new Pen(Pal.Grid)) e.Graphics.DrawLine(gp, e.Bounds.Right - 2, e.Bounds.Top, e.Bounds.Right - 2, e.Bounds.Bottom);
                 }
                 TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
                     (e.Header.TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left);
@@ -82,7 +82,7 @@ namespace ModemHotspot
                 TextRenderer.DrawText(e.Graphics, e.SubItem.Text, lv.Font, r, c, f);
                 // the same column lines as the header
                 if (e.ColumnIndex < lv.Columns.Count - 1)
-                    using (Pen p = new Pen(Pal.Grid)) e.Graphics.DrawLine(p, b.Right - 1, b.Top, b.Right - 1, b.Bottom);
+                    using (Pen p = new Pen(Pal.Grid)) e.Graphics.DrawLine(p, b.Right - 2, b.Top, b.Right - 2, b.Bottom);   // same x as Windows' lines under the rows
             };
             // dark scroll bars and the header area right of the last column
             lv.HandleCreated += delegate

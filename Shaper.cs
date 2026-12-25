@@ -16,7 +16,7 @@ namespace ModemHotspot
     {
         public const int LayerNetwork = 0;
         public const int LayerNetworkForward = 1;
-        public const ulong FlagSniff = 1;
+        public const ulong FlagSniff = 1, FlagDrop = 2;
         public const int LayerForward = 1;
         public const int AddrSize = 80;   // sizeof(WINDIVERT_ADDRESS)
 
@@ -190,6 +190,8 @@ namespace ModemHotspot
             public readonly Lane Down = new Lane(), Up = new Lane();
             public readonly DeviceStats Stats = new DeviceStats();
             public long LastDown, LastUp;
+            public long Delivered;                      // bytes Windows really forwarded to the device
+            public double WinStart; public long WinBytes; public int Strikes;
         }
 
         class Held
@@ -299,6 +301,11 @@ namespace ModemHotspot
                     // forward layer, so the sharing NAT is not disturbed.
                     IntPtr v6 = WinDivert.WinDivertOpen("ipv6", WinDivert.LayerNetworkForward, 0, 0);
                     if (v6 != WinDivert.Invalid) { handles.Add(v6); paths.Add(4); }
+                    // what really reaches the devices (copies, after every other handle): shows whether the
+                    // limits hold, and switches to limiting at the forward layer when they do not
+                    fwdFilter = "ip and " + string.Format(range, "ip.DstAddr");
+                    IntPtr dl = WinDivert.WinDivertOpen(fwdFilter, WinDivert.LayerNetworkForward, -100, WinDivert.FlagSniff);
+                    if (dl != WinDivert.Invalid) { handles.Add(dl); paths.Add(5); }
                 }
             }
             catch (DllNotFoundException) { Stop(); return "WinDivert.dll was not found next to the program."; }
@@ -318,7 +325,78 @@ namespace ModemHotspot
             Thread s = new Thread(SendLoop);
             s.IsBackground = true; s.Priority = ThreadPriority.AboveNormal; s.Name = "shaper-send";
             threads.Add(s); s.Start();
+            lock (lk) SyncBlocks();
             return null;
+        }
+
+        // ---------- when holding replies at the internet adapter has no effect ----------
+        // On some connections (seen with a USB cellular modem) a reply held or dropped at the internet adapter
+        // still reaches the device: Windows hands the sharing a copy. Then the limits are applied where Windows
+        // forwards the replies to the devices instead (after the sharing NAT, so reinjecting there is safe).
+        public Action<string> Note;
+        string fwdFilter;
+        volatile bool fwdMode, wantFwd;
+        readonly Dictionary<uint, IntPtr> blockHandles = new Dictionary<uint, IntPtr>();   // under lk
+
+        void StartForwardMode()
+        {
+            wantFwd = false;
+            if (fwdMode || fwdFilter == null || !running) return;
+            IntPtr h = WinDivert.WinDivertOpen(fwdFilter, WinDivert.LayerNetworkForward, 1000, 0);
+            if (h == WinDivert.Invalid) { if (Note != null) Note("Speed limiter: forward-layer limiting could not start (error " + Marshal.GetLastWin32Error() + ")"); return; }
+            WinDivert.WinDivertSetParam(h, WinDivert.ParamQueueLength, 16384);
+            WinDivert.WinDivertSetParam(h, WinDivert.ParamQueueSize, 32u * 1024 * 1024);
+            WinDivert.WinDivertSetParam(h, WinDivert.ParamQueueTime, 200);
+            lock (lk) { handles.Add(h); conns.Clear(); behind.Clear(); }
+            fwdMode = true;
+            Thread t = new Thread(delegate() { RecvLoop(h, 6); });
+            t.IsBackground = true; t.Priority = ThreadPriority.AboveNormal; t.Name = "shaper-fwd";
+            threads.Add(t); t.Start();
+            if (Note != null) Note("Speed limiter: limits did not hold at the internet adapter; now limiting where Windows forwards to the devices");
+        }
+
+        // Blocked devices: everything Windows forwards to or from them is dropped (nothing reinjected).
+        void SyncBlocks()
+        {
+            if (!running) return;
+            foreach (uint ip in blocked)
+                if (!blockHandles.ContainsKey(ip))
+                {
+                    string a = ToStr(ip);
+                    IntPtr h = WinDivert.WinDivertOpen("ip and (ip.DstAddr == " + a + " or ip.SrcAddr == " + a + ")", WinDivert.LayerNetworkForward, 2000, WinDivert.FlagDrop);
+                    if (h != WinDivert.Invalid) blockHandles[ip] = h;
+                }
+            List<uint> gone = new List<uint>();
+            foreach (KeyValuePair<uint, IntPtr> kv in blockHandles) if (!blocked.Contains(kv.Key)) gone.Add(kv.Key);
+            foreach (uint ip in gone) { try { WinDivert.WinDivertClose(blockHandles[ip]); } catch { } blockHandles.Remove(ip); }
+        }
+
+        // A copy of a packet Windows forwarded to a device.
+        int Deliver(byte[] buf, int off, int len)
+        {
+            if (len < 20 || (buf[off] >> 4) != 4) return 2;
+            uint dst = ToUint(buf, off + 16);
+            if (dst < netFirst || dst > netLast || dst == hostIp) return 2;
+            lock (lk)
+            {
+                Device d;
+                if (!devices.TryGetValue(dst, out d)) return 2;
+                d.Delivered += len;
+                if (fwdMode || wantFwd) return 2;
+                double now = Now;
+                if (d.WinStart <= 0) { d.WinStart = now; d.WinBytes = 0; }
+                d.WinBytes += len;
+                double dt = now - d.WinStart;
+                if (dt >= 3)
+                {
+                    double rate = d.WinBytes * 8 / dt;
+                    bool leak = d.Blocked ? rate > 160000 : d.Down.Bps > 0 && rate > Math.Max(2.0 * d.Down.Bps, d.Down.Bps + 500000);
+                    d.Strikes = leak ? d.Strikes + 1 : 0;
+                    if (d.Strikes >= 2) { wantFwd = true; wake.Set(); }
+                    d.WinStart = now; d.WinBytes = 0;
+                }
+            }
+            return 2;
         }
 
         public void Stop()
@@ -330,6 +408,8 @@ namespace ModemHotspot
             wake.Set();
             foreach (Thread t in threads) { try { t.Join(1500); } catch { } }
             foreach (IntPtr h in handles) { try { WinDivert.WinDivertClose(h); } catch { } }
+            lock (lk) { foreach (IntPtr bh in blockHandles.Values) { try { WinDivert.WinDivertClose(bh); } catch { } } blockHandles.Clear(); }
+            fwdMode = false; wantFwd = false;
             handles.Clear(); threads.Clear();
             lock (lk) { heap.Clear(); devices.Clear(); conns.Clear(); behind.Clear(); }
             if (was) timeEndPeriod(1);
@@ -357,6 +437,7 @@ namespace ModemHotspot
         void ApplyRules()
         {
             foreach (Device d in devices.Values) Configure(d);
+            SyncBlocks();
         }
 
         void Configure(Device d)
@@ -413,7 +494,7 @@ namespace ModemHotspot
             return "device packets " + Interlocked.Read(ref cUp) + ", replies at the internet adapter " + Interlocked.Read(ref cWan) +
                 " (" + Interlocked.Read(ref cWanMapped) + " matched to a device), replies after sharing " + Interlocked.Read(ref cDownLocal) +
                 ", forwarded " + Interlocked.Read(ref cFwd) + ", connections known " + n + (wanPath ? "" : " (no internet-adapter path)") +
-                "; TTL fixed here " + Interlocked.Read(ref cTtl) + "; IPv6 stopped " + Interlocked.Read(ref cV6) + " (" + Interlocked.Read(ref cV6Bytes) / 1024 + " KB)" +
+                "; TTL fixed here " + Interlocked.Read(ref cTtl) + (fwdMode ? "; limiting at the forward layer" : "") + "; IPv6 stopped " + Interlocked.Read(ref cV6) + " (" + Interlocked.Read(ref cV6Bytes) / 1024 + " KB)" +
                 "; slowed " + Interlocked.Read(ref cHeld) + ", dropped " + Interlocked.Read(ref cDrop) + "; " + Limits();
         }
 
@@ -426,7 +507,7 @@ namespace ModemHotspot
                 sb.Append("default ").Append(defDownBps / 1000).Append("/").Append(defUpBps / 1000).Append(" kbps");
                 foreach (Device d in devices.Values)
                     sb.Append(", ").Append(ToStr(d.Ip)).Append(" ").Append(d.Down.Bps / 1000).Append("/").Append(d.Up.Bps / 1000)
-                      .Append(d.Blocked ? " blocked" : "").Append(" (").Append(d.Stats.BytesDown / 1048576).Append(" MB down, ").Append(d.Stats.BytesUp / 1048576).Append(" MB up)");
+                      .Append(d.Blocked ? " blocked" : "").Append(" (").Append(d.Stats.BytesDown / 1048576).Append(" MB down, delivered ").Append(d.Delivered / 1048576).Append(" MB, ").Append(d.Stats.BytesUp / 1048576).Append(" MB up)");
             }
             return sb.ToString();
         }
@@ -490,6 +571,7 @@ namespace ModemHotspot
                         : (buf[off] >> 4) == 6 && off + 40 <= len ? 40 + ((buf[off + 4] << 8) | buf[off + 5]) : (int)len - off;
                     if (plen < 20 || off + plen > len) plen = (int)len - off;
                     int v = path == 2 ? Watch(buf, off, plen)
+                        : path == 5 ? Deliver(buf, off, plen)
                         : path == 4 ? V6(plen)
                         : Classify(h, buf, off, plen, addr, i * A, path);   // 0 pass, 1 held, 2 dropped
                     if (v == 0)
@@ -501,7 +583,7 @@ namespace ModemHotspot
                     else if (v == 1) held = true;
                     off += plen;
                 }
-                if (outN > 0 && path != 2) WinDivert.WinDivertSendEx(h, outBuf, (uint)outLen, out sent, 0, outAddr, (uint)(outN * A), IntPtr.Zero);
+                if (outN > 0 && path != 2 && path != 5) WinDivert.WinDivertSendEx(h, outBuf, (uint)outLen, out sent, 0, outAddr, (uint)(outN * A), IntPtr.Zero);
                 if (held) wake.Set();
             }
         }
@@ -542,6 +624,14 @@ namespace ModemHotspot
                 ip = DeviceOf(buf, off, len);
                 if (ip == 0) return 0;                       // this PC's own traffic
                 Interlocked.Increment(ref cWanMapped);
+                if (fwdMode) return 0;                       // limited at the forward layer instead
+                up = false;
+            }
+            else if (path == 6)
+            {
+                // replies Windows forwards to a device (forward-layer limiting)
+                ip = dst;
+                if (dst < netFirst || dst > netLast || dst == hostIp) return 0;
                 up = false;
             }
             else if (path == 3)
@@ -575,7 +665,7 @@ namespace ModemHotspot
             int payload = len, tcpOff = -1, tcpFlags = 0;
             uint ackNo = 0;
             ulong ackKey = 0;
-            if (path == 1 && buf[off + 9] == 6)
+            if ((path == 1 || path == 6) && buf[off + 9] == 6)
             {
                 int ihl = (buf[off] & 15) * 4;
                 if (ihl + 20 <= len)
@@ -603,7 +693,7 @@ namespace ModemHotspot
                 Lane lane = up ? d.Up : d.Down, heldLane = null;
                 int heldLen = len;
                 // the packet itself (download on path 1, either direction on path 0)
-                if (lane.Bps > 0 && (up || payload > 0 || path != 1))
+                if (lane.Bps > 0 && (up || payload > 0 || (path != 1 && path != 6)))
                 {
                     if (lane.NextFree < now - Burst) lane.NextFree = now - Burst;
                     double dd = Math.Max(now, lane.NextFree);
@@ -785,6 +875,7 @@ namespace ModemHotspot
             List<Held> ready = new List<Held>();
             while (running)
             {
+                if (wantFwd) StartForwardMode();
                 int wait = 50;
                 lock (lk)
                 {

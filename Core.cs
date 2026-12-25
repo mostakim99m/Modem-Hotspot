@@ -712,6 +712,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
         // Starts the speed limiter on the hotspot subnet. Returns null on success.
         public string StartShaper()
         {
+            Shaper.Note = delegate(string l) { Log(l); };
             IPAddress ip = HotspotIp();
             if (ip == null)
             {
