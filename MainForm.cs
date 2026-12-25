@@ -307,10 +307,10 @@ namespace ModemHotspot
         void ShowMain()
         {
             bool hidden = !Visible || WindowState == FormWindowState.Minimized;
-            if (hidden) Opacity = 0;   // painted first, then shown (no white flash in the dark theme)
+            if (hidden && IsHandleCreated) Pal.Cloak(Handle, true);   // painted first, then shown (no white flash)
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-            if (hidden) { Update(); Refresh(); Opacity = 1; }
+            if (hidden) { Update(); Refresh(); Pal.Cloak(Handle, false); }
             Activate();
         }
 
@@ -336,10 +336,10 @@ namespace ModemHotspot
         {
             if (m.Msg == 0x0112 && ((int)m.WParam & 0xFFF0) == 0xF120 && WindowState == FormWindowState.Minimized)   // WM_SYSCOMMAND, SC_RESTORE
             {
-                Opacity = 0;
+                Pal.Cloak(Handle, true);
                 base.WndProc(ref m);
                 Update(); Refresh();
-                Opacity = 1;
+                Pal.Cloak(Handle, false);
                 return;
             }
             base.WndProc(ref m);

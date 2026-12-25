@@ -153,6 +153,11 @@ namespace ModemHotspot
             catch { }
         }
 
+        public static void Cloak(IntPtr handle, bool on)
+        {
+            try { int v = on ? 1 : 0; DwmSetWindowAttribute(handle, 13, ref v, 4); } catch { }   // DWMWA_CLOAK
+        }
+
         // Windows 11: rounded window corners (ignored on Windows 10).
         public static void RoundCorners(IntPtr handle)
         {
@@ -761,20 +766,22 @@ namespace ModemHotspot
             AutoScaleMode = AutoScaleMode.None;
             BackColor = Pal.Bg; ForeColor = Pal.Text;
             DoubleBuffered = true;
-            Opacity = 0;   // shown once painted (no white flash in the dark theme)
         }
 
+        // Hidden from the screen (DWM "cloak") until painted: no white flash in the dark theme. Opacity did
+        // the same but sometimes showed a rectangle at the top left while the window was being made.
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             Pal.DarkTitleBar(Handle, Pal.Dark);
+            Pal.Cloak(Handle, true);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             Update();
-            Opacity = 1;
+            Pal.Cloak(Handle, false);
         }
 
         public static void Style(Control root)
