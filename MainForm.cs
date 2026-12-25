@@ -714,6 +714,7 @@ namespace ModemHotspot
         // A device counts as connected while it answers a ping OR moves data, and for 45 s after the last of
         // either: phones often ignore pings (sleeping screen, firewall), which made a working device show offline.
         readonly Dictionary<string, DateTime> activeAt = new Dictionary<string, DateTime>();   // by IP
+        readonly HashSet<string> onlineNow = new HashSet<string>();
 
         void ShowClients(List<ClientInfo> res)
         {
@@ -725,6 +726,10 @@ namespace ModemHotspot
                 if (c.Online || moving) activeAt[c.Ip] = seenNow;
                 DateTime t;
                 c.Online = activeAt.TryGetValue(c.Ip, out t) && (seenNow - t).TotalSeconds < 45;
+                // in the log, so a phone dropping off can be matched with what happened at that moment
+                bool was = onlineNow.Contains(c.Ip);
+                if (c.Online && !was) { onlineNow.Add(c.Ip); engine.Log(seenNow.ToString("HH:mm:ss") + " device online: " + c.Ip); }
+                else if (!c.Online && was) { onlineNow.Remove(c.Ip); engine.Log(seenNow.ToString("HH:mm:ss") + " device offline: " + c.Ip + " (no answer for 45 s)"); }
             }
             List<ClientInfo> fresh = new List<ClientInfo>();
             HashSet<string> now = new HashSet<string>();
@@ -842,7 +847,7 @@ namespace ModemHotspot
             clients = new List<ClientInfo>();
             stats = new Dictionary<string, DeviceStats>();
             onlineSet.Clear();
-            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear(); saveTick = 0; lastProbe = null; activeAt.Clear();
+            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear(); saveTick = 0; lastProbe = null; activeAt.Clear(); onlineNow.Clear();
             lastActive = DateTime.Now; lastBytes = 0;
             PushRules();
             if (!NeedShaper()) engine.Log("Speed limiter: off (no limit or block set)");   // on/failed is logged when it starts

@@ -802,6 +802,19 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             catch { return false; }
         }
 
+        readonly Dictionary<string, DateTime> lastArp = new Dictionary<string, DateTime>();
+
+        bool ArpDue(string ip)
+        {
+            lock (lastArp)
+            {
+                DateTime t, now = DateTime.Now;
+                if (lastArp.TryGetValue(ip, out t) && (now - t).TotalSeconds < 15) return false;
+                lastArp[ip] = now;
+                return true;
+            }
+        }
+
         public List<ClientInfo> ScanClients()
         {
             List<ClientInfo> rows = new List<ClientInfo>();
@@ -828,8 +841,9 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                             PingReply r = p.Send(c.Ip, 800);
                             c.Online = r.Status == IPStatus.Success;
                         }
-                        // an idle phone often ignores pings but still answers ARP while it is connected
-                        if (!c.Online) c.Online = ArpAnswers(c.Ip, idx);
+                        // an idle phone often ignores pings but still answers ARP while it is connected. The
+                        // ARP check re-resolves the address (a moment without it), so at most every 15 s per device.
+                        if (!c.Online && ArpDue(c.Ip)) c.Online = ArpAnswers(c.Ip, idx);
                     }
                     catch { }
                 }));

@@ -6,7 +6,7 @@ SetCompressor /SOLID lzma
 
 !define APP      "Modem Hotspot"
 !ifndef VERSION
-  !define VERSION "5.4"  ; the GitHub workflow passes /DVERSION=x.y.z
+  !define VERSION "5.5"  ; the GitHub workflow passes /DVERSION=x.y.z
 !endif
 !define EXE      "ModemHotspot.exe"
 !define UNKEY    "Software\Microsoft\Windows\CurrentVersion\Uninstall\ModemHotspot"
