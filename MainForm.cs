@@ -314,6 +314,23 @@ namespace ModemHotspot
             Activate();
         }
 
+        // Centred on the screen the first time it shows, and whenever it would be off-screen. Started hidden in
+        // the tray, Windows placed it at a default spot (seen at the bottom left).
+        bool placed;
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            if (Visible && WindowState == FormWindowState.Normal)
+            {
+                Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+                bool onScreen = false;
+                foreach (Screen sc in Screen.AllScreens) if (sc.WorkingArea.Contains(Bounds)) { onScreen = true; break; }
+                if (!placed || !onScreen)
+                    Location = new Point(wa.X + (wa.Width - Width) / 2, wa.Y + (wa.Height - Height) / 2);
+                placed = true;
+            }
+            base.OnVisibleChanged(e);
+        }
+
         // Restoring from the taskbar: the same, painted before it is shown.
         protected override void WndProc(ref Message m)
         {

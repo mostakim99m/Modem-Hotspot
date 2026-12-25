@@ -45,15 +45,31 @@ namespace ModemHotspot
                 TextRenderer.DrawText(e.Graphics, e.Header.Text.Trim(), lv.Font, r, Pal.Sub, f);
             };
             // Rows drawn by the app too: Windows' hover highlight turns the text black in the dark theme.
+            // The row itself: only the part right of the last column (the cells paint themselves). Filling the
+            // whole row here wiped the cells when Windows repainted just the row under the mouse.
             lv.DrawItem += delegate(object o, DrawListViewItemEventArgs e)
             {
-                using (SolidBrush b = new SolidBrush(e.Item.Selected ? Pal.Select : Pal.Input)) e.Graphics.FillRectangle(b, e.Bounds);
+                int cols = 0;
+                foreach (ColumnHeader c in lv.Columns) cols += c.Width;
+                Rectangle rest = new Rectangle(e.Bounds.X + cols, e.Bounds.Y, Math.Max(0, e.Bounds.Width - cols), e.Bounds.Height);
+                if (rest.Width > 0) using (SolidBrush b = new SolidBrush(e.Item.Selected ? Pal.ListSelect : Pal.Input)) e.Graphics.FillRectangle(b, rest);
             };
+            // and the row under the mouse is repainted whole, cells included
+            ListViewItem hot = null;
+            lv.MouseMove += delegate(object o, MouseEventArgs e)
+            {
+                ListViewItem it = lv.GetItemAt(e.X, e.Y);
+                if (it == hot) return;
+                if (hot != null && hot.ListView == lv) lv.Invalidate(hot.Bounds);
+                if (it != null) lv.Invalidate(it.Bounds);
+                hot = it;
+            };
+            lv.MouseLeave += delegate { if (hot != null && hot.ListView == lv) lv.Invalidate(hot.Bounds); hot = null; };
             lv.DrawSubItem += delegate(object o, DrawListViewSubItemEventArgs e)
             {
                 Rectangle b = e.Bounds;
                 if (e.ColumnIndex == 0) b.Width = lv.Columns[0].Width;
-                using (SolidBrush br = new SolidBrush(e.Item.Selected ? Pal.Select : Pal.Input)) e.Graphics.FillRectangle(br, b);
+                using (SolidBrush br = new SolidBrush(e.Item.Selected ? Pal.ListSelect : Pal.Input)) e.Graphics.FillRectangle(br, b);
                 HorizontalAlignment al = lv.Columns[e.ColumnIndex].TextAlign;
                 TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
                     (al == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left);
