@@ -636,6 +636,7 @@ namespace ModemHotspot
             public uint Sent, Real;          // ACK number given to the device / sent by the server
             public byte[] Tpl; public int TplLen; public byte[] Addr; public IntPtr H;   // last bare ACK
             public Device Dev;
+            public int Ws = -1;              // the server's window scale (from its SYN-ACK), -1 = not seen
         }
         readonly Dictionary<ulong, Conn> conns = new Dictionary<ulong, Conn>();   // under lk
         readonly HashSet<ulong> behind = new HashSet<ulong>();                     // conns with Real != Sent
@@ -667,6 +668,41 @@ namespace ModemHotspot
             b[t + 8] = (byte)(ack >> 24); b[t + 9] = (byte)(ack >> 16); b[t + 10] = (byte)(ack >> 8); b[t + 11] = (byte)ack;
         }
 
+        // The window scale option of a SYN-ACK (0 when it has none).
+        static int WindowScale(byte[] b, int t, int tcpLen)
+        {
+            int end = t + Math.Min(tcpLen, (b[t + 12] >> 4) * 4), i = t + 20;
+            while (i < end)
+            {
+                int kind = b[i];
+                if (kind == 0) break;
+                if (kind == 1) { i++; continue; }
+                if (i + 1 >= end) break;
+                int l = b[i + 1];
+                if (l < 2) break;
+                if (kind == 3 && l == 3 && i + 2 < end) return Math.Min(14, (int)b[i + 2]);
+                i += l;
+            }
+            return 0;
+        }
+
+        // Keeps the window the server offers the device small (about 0.3 s at the upload rate), so the device
+        // does not pile seconds of data into its send buffer: speed tests count that buffer as "uploaded".
+        void ClampWindow(Conn c, byte[] b, int t)
+        {
+            if (c.Ws < 0 || c.Dev.Up.Bps <= 0) return;
+            long want = Math.Max(4 * 1460, c.Dev.Up.Bps / 8 * 3 / 10);
+            int w = (int)Math.Max(1, want >> c.Ws);
+            int cur = (b[t + 14] << 8) | b[t + 15];
+            if (cur <= w) return;
+            int sum = ~((b[t + 16] << 8) | b[t + 17]) & 0xFFFF;
+            sum += (~cur & 0xFFFF) + w;
+            while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+            sum = ~sum & 0xFFFF;
+            b[t + 16] = (byte)(sum >> 8); b[t + 17] = (byte)sum;
+            b[t + 14] = (byte)(w >> 8); b[t + 15] = (byte)w;
+        }
+
         // Returns false when the packet is dropped (a bare ACK whose news is sent later). Called under lk.
         bool AckLimit(Device d, IntPtr h, byte[] buf, int off, int len, int t, int flags, uint ack, ulong key, int payload, byte[] addrs, int addrOff)
         {
@@ -681,6 +717,7 @@ namespace ModemHotspot
                     if ((flags & 0x04) != 0) conns.Remove(key);
                 }
                 else if ((flags & 0x04) == 0) { if (conns.Count > 50000) { conns.Clear(); behind.Clear(); } c = new Conn(); c.Sent = c.Real = ack; c.Dev = d; conns[key] = c; }
+                if (c != null && (flags & 0x02) != 0) c.Ws = WindowScale(buf, t, len - (t - off));
                 return true;
             }
             if (!conns.TryGetValue(key, out c))
@@ -707,6 +744,7 @@ namespace ModemHotspot
                 if (take == 0 && want != 0) return false;            // nothing new for the device yet
             }
             if (ack != c.Sent && After(ack, c.Sent)) SetAck(buf, t, c.Sent);
+            ClampWindow(c, buf, t);
             if (fin) { conns.Remove(key); behind.Remove(key); }
             return true;
         }
@@ -734,6 +772,7 @@ namespace ModemHotspot
                 Held x = new Held();
                 x.Data = new byte[c.TplLen]; Buffer.BlockCopy(c.Tpl, 0, x.Data, 0, c.TplLen); x.Len = c.TplLen;
                 SetAck(x.Data, (x.Data[0] & 15) * 4, c.Sent);
+                ClampWindow(c, x.Data, (x.Data[0] & 15) * 4);
                 x.Addr = c.Addr; x.Handle = c.H;
                 outList.Add(x);
                 if (c.Sent == c.Real) (done ?? (done = new List<ulong>())).Add(key);
