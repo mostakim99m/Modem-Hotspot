@@ -9,17 +9,29 @@ using Microsoft.Win32;
 namespace ModemHotspot
 {
     // ---------------- theme ----------------
-    // A flat drop-down list draws its arrow button in system colours (white in the dark theme).
-    // This paints the button again in the app's colours after Windows has drawn the control.
+    // Drop-down lists are drawn entirely by the app: Windows draws a flat combo box (and its arrow
+    // button, on every mouse-over) in light system colours first, which flashes white in the dark theme.
     class ComboArrow : NativeWindow
     {
         readonly ComboBox box;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct PAINTSTRUCT
+        {
+            public IntPtr hdc; public int fErase; public int left, top, right, bottom; public int fRestore, fIncUpdate;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] reserved;
+        }
+        [DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
+        [DllImport("user32.dll")] static extern bool EndPaint(IntPtr hwnd, ref PAINTSTRUCT ps);
 
         ComboArrow(ComboBox box)
         {
             this.box = box;
             AssignHandle(box.Handle);
             box.HandleDestroyed += delegate { ReleaseHandle(); };
+            box.DropDownClosed += delegate { box.Invalidate(); };
+            box.GotFocus += delegate { box.Invalidate(); };
+            box.LostFocus += delegate { box.Invalidate(); };
         }
 
         public static void Attach(ComboBox box)
@@ -32,31 +44,36 @@ namespace ModemHotspot
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == 0x000F)   // WM_PAINT: all of it here, nothing from Windows
+            {
+                PAINTSTRUCT ps;
+                IntPtr hdc = BeginPaint(m.HWnd, out ps);
+                try { using (Graphics g = Graphics.FromHdc(hdc)) Draw(g); } catch { }
+                EndPaint(m.HWnd, ref ps);
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == 0x0014) { m.Result = (IntPtr)1; return; }   // WM_ERASEBKGND: painted above
             base.WndProc(ref m);
-            if (m.Msg == 0x000F || m.Msg == 0x0085 || m.Msg == 0x0014) Paint();   // WM_PAINT, WM_NCPAINT, WM_ERASEBKGND
         }
 
-        void Paint()
+        void Draw(Graphics g)
         {
-            try
+            int w = box.Width, h = box.Height;
+            bool on = box.Enabled;
+            using (SolidBrush b = new SolidBrush(on ? Pal.Input : Pal.Card)) g.FillRectangle(b, 0, 0, w, h);
+            using (Pen p = new Pen(box.Focused || box.DroppedDown ? Pal.Accent : Pal.Border)) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
+            int bw = SystemInformation.VerticalScrollBarWidth + 2;
+            Rectangle tr = new Rectangle(Ui.S(6), 0, w - bw - Ui.S(8), h);
+            TextRenderer.DrawText(g, box.Text, box.Font, tr, on ? Pal.Text : Pal.Sub,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float cx = w - bw / 2f - 1, cy = h / 2f, a = Ui.S(4);
+            using (Pen p = new Pen(on ? Pal.Sub : Pal.Border, Ui.S(2) * 0.8f))
             {
-                int w = box.Width, h = box.Height;
-                int bw = SystemInformation.VerticalScrollBarWidth + 2;
-                Rectangle r = new Rectangle(w - bw - 1, 1, bw, h - 2);
-                using (Graphics g = Graphics.FromHwnd(box.Handle))
-                {
-                    using (SolidBrush b = new SolidBrush(box.Enabled ? Pal.Input : Pal.Card)) g.FillRectangle(b, r);
-                    using (Pen p = new Pen(Pal.Border)) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    float cx = r.Left + r.Width / 2f, cy = h / 2f, a = Ui.S(4);
-                    using (Pen p = new Pen(box.Enabled ? Pal.Sub : Pal.Border, Ui.S(2) * 0.8f))
-                    {
-                        p.StartCap = p.EndCap = LineCap.Round;
-                        g.DrawLines(p, new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) });
-                    }
-                }
+                p.StartCap = p.EndCap = LineCap.Round;
+                g.DrawLines(p, new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) });
             }
-            catch { }
         }
     }
 
@@ -602,12 +619,21 @@ namespace ModemHotspot
             Font = new Font("Segoe UI", 9.5f);
             AutoScaleMode = AutoScaleMode.None;
             BackColor = Pal.Bg; ForeColor = Pal.Text;
+            DoubleBuffered = true;
+            Opacity = 0;   // shown once painted (no white flash in the dark theme)
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             Pal.DarkTitleBar(Handle, Pal.Dark);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Update();
+            Opacity = 1;
         }
 
         public static void Style(Control root)
