@@ -17,7 +17,7 @@ namespace ModemHotspot
     // back to ordinary DNS. DNS over HTTPS inside a browser cannot be seen this way.
     class DnsGuard
     {
-        IntPtr handle = WinDivert.Invalid;
+        IntPtr handle = WinDivert.Invalid, dotDrop = WinDivert.Invalid;
         Thread thread;
         volatile bool running;
         volatile HashSet<string> blockAds = new HashSet<string>(), blockSocial = new HashSet<string>();
@@ -43,6 +43,9 @@ namespace ModemHotspot
             {
                 handle = WinDivert.WinDivertOpen(filter, WinDivert.LayerNetwork, 500, 0);
                 if (handle == WinDivert.Invalid) return "WinDivert could not start (error " + Marshal.GetLastWin32Error() + ").";
+                // DNS over TLS to an outside server (Android "Private DNS") is forwarded by Windows and never
+                // passes the handle above: dropped where it is forwarded (nothing reinjected).
+                dotDrop = WinDivert.WinDivertOpen("ip and " + src + " and tcp.DstPort == 853", WinDivert.LayerNetworkForward, 0, WinDivert.FlagDrop);
             }
             catch (DllNotFoundException) { return "WinDivert.dll was not found next to the program."; }
             catch (Exception ex) { return ex.Message; }
@@ -59,6 +62,9 @@ namespace ModemHotspot
             IntPtr h = handle;
             handle = WinDivert.Invalid;
             if (h != WinDivert.Invalid) { try { WinDivert.WinDivertShutdown(h, 3); WinDivert.WinDivertClose(h); } catch { } }
+            IntPtr d = dotDrop;
+            dotDrop = WinDivert.Invalid;
+            if (d != WinDivert.Invalid) { try { WinDivert.WinDivertClose(d); } catch { } }
             if (thread != null) { try { thread.Join(1000); } catch { } thread = null; }
         }
 

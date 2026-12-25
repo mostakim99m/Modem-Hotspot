@@ -17,7 +17,6 @@ namespace ModemHotspot
         public const int LayerNetwork = 0;
         public const int LayerNetworkForward = 1;
         public const ulong FlagSniff = 1, FlagDrop = 2;
-        public const int LayerForward = 1;
         public const int AddrSize = 80;   // sizeof(WINDIVERT_ADDRESS)
 
         [DllImport("WinDivert.dll", SetLastError = true, CharSet = CharSet.Ansi)]
@@ -169,7 +168,6 @@ namespace ModemHotspot
     {
         public long BytesDown, BytesUp;      // since the hotspot started
         public double RateDown, RateUp;      // bits per second, last second
-        public long DroppedDown, DroppedUp;  // packets dropped by the limit or a block
     }
 
     class Shaper
@@ -235,9 +233,8 @@ namespace ModemHotspot
         // the device's own packets (remote address, port and protocol -> device).
         readonly object flowLk = new object();
         readonly Dictionary<ulong, uint> flows = new Dictionary<ulong, uint>();
-        volatile bool wanPath, wanUpPath;
-        long cWanUp, cWanUpMapped;
-        long cUp, cDownLocal, cWan, cWanMapped, cFwd, cHeld, cDrop;   // packets seen per path (diagnostics log)
+        volatile bool wanPath;
+        long cWan, cWanMapped, cHeld, cDrop;   // for the diagnostics log
 
         [DllImport("winmm.dll")] static extern int timeBeginPeriod(int ms);
         [DllImport("winmm.dll")] static extern int timeEndPeriod(int ms);
@@ -262,7 +259,7 @@ namespace ModemHotspot
         {
             Stop();
             lock (flowLk) flows.Clear();
-            cUp = cDownLocal = cWan = cWanMapped = cFwd = cHeld = cDrop = cWanUp = cWanUpMapped = cV6 = cV6Bytes = cTtl = 0;
+            cWan = cWanMapped = cHeld = cDrop = cV6 = cV6Bytes = cTtl = 0;
             List<int> paths = new List<int>();
             netFirst = ToUint(first); netLast = ToUint(last); hostIp = ToUint(host);
             string range = "{0} >= " + first + " and {0} <= " + last + " and {0} != " + host;
@@ -407,7 +404,7 @@ namespace ModemHotspot
 
         public void Stop()
         {
-            wanPath = false; wanUpPath = false;
+            wanPath = false;
             bool was = running;
             running = false;
             foreach (IntPtr h in handles) { try { WinDivert.WinDivertShutdown(h, 3); } catch { } }
@@ -470,7 +467,6 @@ namespace ModemHotspot
                     DeviceStats s = new DeviceStats();
                     s.BytesDown = d.Stats.BytesDown; s.BytesUp = d.Stats.BytesUp;
                     s.RateDown = d.Stats.RateDown; s.RateUp = d.Stats.RateUp;
-                    s.DroppedDown = d.Stats.DroppedDown; s.DroppedUp = d.Stats.DroppedUp;
                     res[ToStr(d.Ip)] = s;
                 }
             }
@@ -490,34 +486,31 @@ namespace ModemHotspot
             lastRateAt = now;
         }
 
-        // ---------- packet path ----------
-        // Packets are taken in batches (up to 255 per call); the ones that may pass now go back in one
-        // batch as well. One call per packet falls behind at full speed and shows up as latency.
-        // Packets seen on each path so far (for the diagnostics log).
+        // ---------- diagnostics ----------
+        // One short line: where limits apply, what was slowed or dropped, and each device's limit and data.
         public string Probe()
         {
-            int n; lock (flowLk) n = flows.Count;
-            return "device packets " + Interlocked.Read(ref cUp) + ", replies at the internet adapter " + Interlocked.Read(ref cWan) +
-                " (" + Interlocked.Read(ref cWanMapped) + " matched to a device), replies after sharing " + Interlocked.Read(ref cDownLocal) +
-                ", forwarded " + Interlocked.Read(ref cFwd) + ", connections known " + n + (wanPath ? "" : " (no internet-adapter path)") +
-                "; TTL fixed here " + Interlocked.Read(ref cTtl) + (fwdMode ? "; limiting at the forward layer" : "") + "; IPv6 stopped " + Interlocked.Read(ref cV6) + " (" + Interlocked.Read(ref cV6Bytes) / 1024 + " KB)" +
-                "; slowed " + Interlocked.Read(ref cHeld) + ", dropped " + Interlocked.Read(ref cDrop) + "; " + Limits();
-        }
-
-        // Limits in force per device (diagnostics log).
-        string Limits()
-        {
             System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            sb.Append(fwdMode ? "at the forward layer" : wanPath ? "at the internet adapter" : "on the hotspot side");
+            if (wanPath) sb.Append(" (replies ").Append(Interlocked.Read(ref cWan)).Append(", for devices ").Append(Interlocked.Read(ref cWanMapped)).Append(")");
+            sb.Append("; slowed ").Append(Interlocked.Read(ref cHeld)).Append(", dropped ").Append(Interlocked.Read(ref cDrop));
+            long ttl = Interlocked.Read(ref cTtl), v6 = Interlocked.Read(ref cV6);
+            if (ttl > 0) sb.Append("; TTL fixed ").Append(ttl);
+            if (v6 > 0) sb.Append("; IPv6 stopped ").Append(v6);
             lock (lk)
             {
-                sb.Append("default ").Append(defDownBps / 1000).Append("/").Append(defUpBps / 1000).Append(" kbps");
+                sb.Append("; default ").Append(defDownBps / 1000).Append("/").Append(defUpBps / 1000).Append(" kbps");
                 foreach (Device d in devices.Values)
-                    sb.Append(", ").Append(ToStr(d.Ip)).Append(" ").Append(d.Down.Bps / 1000).Append("/").Append(d.Up.Bps / 1000)
-                      .Append(d.Blocked ? " blocked" : "").Append(" (").Append(d.Stats.BytesDown / 1048576).Append(" MB down, delivered ").Append(d.Delivered / 1048576).Append(" MB, ").Append(d.Stats.BytesUp / 1048576).Append(" MB up)");
+                    sb.Append("; ").Append(ToStr(d.Ip)).Append(" ").Append(d.Down.Bps / 1000).Append("/").Append(d.Up.Bps / 1000)
+                      .Append(d.Blocked ? " blocked" : "").Append(": ").Append(Ui.Bytes(d.Stats.BytesDown)).Append(" down, ")
+                      .Append(Ui.Bytes(d.Stats.BytesUp)).Append(" up, delivered ").Append(Ui.Bytes(d.Delivered));
             }
             return sb.ToString();
         }
 
+        // ---------- packet path ----------
+        // Packets are taken in batches (up to 255 per call); the ones that may pass now go back in one
+        // batch as well. One call per packet falls behind at full speed and shows up as latency.
         static ulong FlowKey(int proto, uint ip, int port) { return ((ulong)proto << 48) | ((ulong)ip << 16) | (uint)port; }
 
         // Remembers "device talks to server:port" from a device's packet.
@@ -539,16 +532,6 @@ namespace ModemHotspot
             int ihl = (b[off] & 15) * 4, proto = b[off + 9];
             if ((proto != 6 && proto != 17) || ihl + 4 > len) return 0;
             ulong key = FlowKey(proto, ToUint(b, off + 12), (b[off + ihl] << 8) | b[off + ihl + 1]);
-            uint c;
-            lock (flowLk) return flows.TryGetValue(key, out c) ? c : 0;
-        }
-
-        // The device an upload (leaving with this PC's address, after sharing) came from, or 0.
-        uint DeviceOfUpload(byte[] b, int off, int len)
-        {
-            int ihl = (b[off] & 15) * 4, proto = b[off + 9];
-            if ((proto != 6 && proto != 17) || ihl + 4 > len) return 0;
-            ulong key = FlowKey(proto, ToUint(b, off + 16), (b[off + ihl + 2] << 8) | b[off + ihl + 3]);
             uint c;
             lock (flowLk) return flows.TryGetValue(key, out c) ? c : 0;
         }
@@ -602,7 +585,6 @@ namespace ModemHotspot
         {
             if (len >= 20 && (buf[off] >> 4) == 4)
             {
-                Interlocked.Increment(ref cFwd);
                 uint src = ToUint(buf, off + 12);
                 if (src >= netFirst && src <= netLast && src != hostIp) Learn(buf, off, len, src);
             }
@@ -611,7 +593,7 @@ namespace ModemHotspot
 
         // Decides one packet: 0 = send on now, 1 = held back by the speed limit, 2 = dropped.
         // path 0: packets of the hotspot network; path 1: replies arriving on the internet adapter;
-        // path 3: the devices' uploads leaving on the internet adapter.
+        // path 6: replies Windows forwards to the devices (when path 1 does not hold them).
         int Classify(IntPtr h, byte[] buf, int off, int len, byte[] addrs, int addrOff, int path)
         {
             if (len < 20 || (buf[off] >> 4) != 4) return 0;
@@ -640,14 +622,6 @@ namespace ModemHotspot
                 if (dst < netFirst || dst > netLast || dst == hostIp) return 0;
                 up = false;
             }
-            else if (path == 3)
-            {
-                Interlocked.Increment(ref cWanUp);
-                ip = DeviceOfUpload(buf, off, len);
-                if (ip == 0) return 0;                       // this PC's own traffic
-                Interlocked.Increment(ref cWanUpMapped);
-                up = true;
-            }
             else
             {
                 up = src >= netFirst && src <= netLast && src != hostIp;
@@ -655,12 +629,11 @@ namespace ModemHotspot
                 if (!up && !(dst >= netFirst && dst <= netLast && dst != hostIp)) return 0;
                 if (up)
                 {
-                    Interlocked.Increment(ref cUp); Learn(buf, off, len, src);
+                    Learn(buf, off, len, src);
                     if (wanPath) { lock (lk) { Device dd; if (devices.TryGetValue(src, out dd) && dd.Blocked) return 2; } return 0; }   // paced through the ACKs at the internet adapter
                 }
                 else
                 {
-                    Interlocked.Increment(ref cDownLocal);
                     if (wanPath) return 0;                   // downloads are limited at the internet adapter
                 }
             }
@@ -690,7 +663,7 @@ namespace ModemHotspot
                 {
                     d = new Device(); d.Ip = ip; Configure(d); devices[ip] = d;
                 }
-                if (d.Blocked) { if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++; return 2; }
+                if (d.Blocked) return 2;
                 if (tcpOff >= 0 && (tcpFlags & 0x10) != 0)
                 {
                     if (!AckLimit(d, h, buf, off, len, tcpOff, tcpFlags, ackNo, ackKey, payload, addrs, addrOff)) { cHeld++; return 2; }
@@ -706,7 +679,6 @@ namespace ModemHotspot
                     double dd = Math.Max(now, lane.NextFree);
                     if (dd - now > DelayOf(lane.Bps) || lane.Queued + len > MaxQueueBytes)
                     {
-                        if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++;
                         cDrop++;
                         return 2;
                     }

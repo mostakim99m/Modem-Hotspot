@@ -12,8 +12,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Modem Hotspot")]
 [assembly: AssemblyCompany("Mostakim Alam")]
 [assembly: AssemblyCopyright("Developed by Mostakim Alam")]
-[assembly: AssemblyVersion("5.0.0.0")]
-[assembly: AssemblyFileVersion("5.0.0.0")]
+[assembly: AssemblyVersion("5.1.0.0")]
+[assembly: AssemblyFileVersion("5.1.0.0")]
 
 namespace ModemHotspot
 {
@@ -105,8 +105,8 @@ namespace ModemHotspot
             Thread.Sleep(seconds * 1000);
             List<string> lines = new List<string>();
             foreach (KeyValuePair<string, DeviceStats> kv in s.Snapshot())
-                lines.Add(kv.Key + " down=" + kv.Value.BytesDown + " up=" + kv.Value.BytesUp +
-                          " dropped=" + (kv.Value.DroppedDown + kv.Value.DroppedUp));
+                lines.Add(kv.Key + " down=" + kv.Value.BytesDown + " up=" + kv.Value.BytesUp);
+            lines.Add(s.Probe());
             s.Stop();
             lines.Add("OK");
             File.WriteAllLines(file, lines.ToArray());

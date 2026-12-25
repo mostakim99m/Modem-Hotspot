@@ -772,8 +772,12 @@ namespace ModemHotspot
                     usage.Add(mac, d, u);
                 }
             if (++saveTick % 30 == 0) usage.Save();
-            // what the limiter sees, for the diagnostics log: every 30 s for the first 10 minutes
-            if (saveTick % 30 == 0 && saveTick <= 600 && engine.Shaper.Running) engine.Log("Limiter: " + engine.Shaper.Probe());
+            // what the limiter does, for the diagnostics log: every minute for the first 10 minutes, when it changed
+            if (saveTick % 60 == 0 && saveTick <= 600 && engine.Shaper.Running)
+            {
+                string pr = engine.Shaper.Probe();
+                if (pr != lastProbe) { engine.Log("Limiter: " + pr); lastProbe = pr; }
+            }
         }
 
         // ---------- start / stop ----------
@@ -825,12 +829,10 @@ namespace ModemHotspot
             clients = new List<ClientInfo>();
             stats = new Dictionary<string, DeviceStats>();
             onlineSet.Clear();
-            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear(); saveTick = 0;
+            lastSnap.Clear(); admitted.Clear(); overLimit.Clear(); overNotified.Clear(); saveTick = 0; lastProbe = null;
             lastActive = DateTime.Now; lastBytes = 0;
             PushRules();
-            engine.Log(NeedShaper()
-                ? (engine.Shaper.Running ? "Speed limiter: on" : "Speed limiter: failed - " + engine.ShaperError)
-                : "Speed limiter: off (no limit or block set)");
+            if (!NeedShaper()) engine.Log("Speed limiter: off (no limit or block set)");   // on/failed is logged when it starts
             scanTimer.Start(); rateTimer.Start();
             ScanTick();
             if (!Visible) tray.ShowBalloonTip(2500, AppInfo.Name, "Hotspot '" + cfg.Ssid + "' is on.", ToolTipIcon.Info);
@@ -986,6 +988,7 @@ namespace ModemHotspot
         }
 
         bool stopping;
+        string lastProbe;
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {

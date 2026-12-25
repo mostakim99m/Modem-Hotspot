@@ -181,7 +181,7 @@ namespace ModemHotspot
         const string ServiceScript = @"
 param([string]$Ssid,[string]$Pass,[string]$Pub,[string]$Mode)
 $ErrorActionPreference='Stop'
-$p=$null; $tm=$null
+$p=$null; $tm=$null; $m=$null
 $mobile = ($Mode -eq 'mobile')
 # The app asks for a clean stop by creating this file (so the clean-up below runs, Mobile Hotspot included).
 $stopFile = Join-Path $env:TEMP 'mh_stop.flag'
@@ -243,10 +243,10 @@ try {
   # The adapter of THIS access point: the Wi-Fi Direct adapter that appeared or came up after Start().
   # (Windows keeps several; sharing the wrong one gives devices an address but no internet.)
   $priv=$null
-  for($i=0;$i -lt 30 -and -not $priv;$i++){
+  for($i=0;$i -lt 60 -and -not $priv;$i++){
     $new = @(Wfd | Where-Object { $_.Status -eq 'Up' -and ((-not $before.ContainsKey([string]$_.InterfaceGuid)) -or $before[[string]$_.InterfaceGuid] -ne 'Up') })
     if($new.Count -ge 1){ $priv=$new[0].Name; Write-Output ('LOG hotspot adapter (came up): ' + $priv + ' | ' + $new[0].InterfaceDescription) }
-    else { Start-Sleep -Milliseconds 500 }
+    else { Start-Sleep -Milliseconds 250 }
   }
   if(-not $priv){
     $a = Wfd | Sort-Object @{Expression={$_.Status -eq 'Up'};Descending=$true} | Select-Object -First 1
@@ -255,8 +255,7 @@ try {
   foreach($a in Wfd){ Write-Output ('LOG after: ' + $a.Name + ' | ' + $a.InterfaceDescription + ' | ' + $a.Status) }
   if(-not $priv){ throw 'Wi-Fi Direct virtual adapter not found.' }
 
-  regsvr32 /s hnetcfg.dll
-  $m = New-Object -ComObject HNetCfg.HNetShare
+  try { $m = New-Object -ComObject HNetCfg.HNetShare } catch { regsvr32 /s hnetcfg.dll; Start-Sleep -Milliseconds 300; $m = New-Object -ComObject HNetCfg.HNetShare }
   function All { foreach($c2 in $m.EnumEveryConnection){ [pscustomobject]@{N=$m.NetConnectionProps.Invoke($c2).Name;C=$c2} } }
   if(-not $mobile){
   foreach($x in @(All)){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($x.C); if($g.SharingEnabled){ Write-Output ('LOG was shared before: ' + $x.N + ' (type ' + $g.SharingConnectionType + ')'); $g.DisableSharing()} }
@@ -286,19 +285,21 @@ try {
   $ip=$null
   $pre3 = ($scope -split '\.')[0..2] -join '.'
   function InScope(){ Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like ($pre3 + '.*') } | Select-Object -First 1 }
-  for($i=0;$i -lt ($(if($mobile){20}else{10})) -and -not $ip;$i++){
+  for($i=0;$i -lt ($(if($mobile){40}else{20})) -and -not $ip;$i++){
     $ip = HotspotIp $priv
     if(-not $ip -and $mobile){
       # Windows' Mobile Hotspot may put the address on another adapter than the one that came up
       $o = InScope
       if($o){ Write-Output ('LOG hotspot adapter (has the address): ' + $o.InterfaceAlias); $priv = $o.InterfaceAlias; $ip = $o.IPAddress }
     }
-    if(-not $ip){ Start-Sleep -Milliseconds 500 }
+    if(-not $ip){ Start-Sleep -Milliseconds 250 }
   }
   if(-not $ip){
     if(EnsureIp $priv){ Start-Sleep -Seconds 1; $ip = HotspotIp $priv; Write-Output ('LOG hotspot address was missing, added ' + $scope + ' -> now ' + $ip) }
   }
   Write-Output ('LOG hotspot address: ' + $ip + ' (ICS scope ' + $scope + ')')
+  Write-Output 'READY'
+  # facts for the diagnostics log, after READY: the hotspot is already usable
   $cfg = Get-NetIPConfiguration -InterfaceAlias $Pub -ErrorAction SilentlyContinue
   if($cfg){ Write-Output ('LOG internet adapter: ' + $Pub + ' | ' + $cfg.InterfaceDescription + ' | IPv4 ' + (($cfg.IPv4Address | ForEach-Object { $_.IPAddress }) -join ',') + ' | gateway ' + (($cfg.IPv4DefaultGateway | ForEach-Object { $_.NextHop }) -join ',') + ' | DNS ' + (($cfg.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses }) -join ',')) }
   $def = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1
@@ -310,13 +311,12 @@ try {
     try { $r = Resolve-DnsName -Name 'www.msftconnecttest.com' -Server $ip -DnsOnly -QuickTimeout -ErrorAction Stop | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1; Write-Output ('LOG DNS through hotspot (' + $ip + '): OK ' + $r.IPAddress) }
     catch { Write-Output ('LOG DNS through hotspot (' + $ip + '): FAILED ' + $_.Exception.Message) }
   }
-  Write-Output 'READY'
 
   # Watch the hotspot while it runs (log only what changes).
   $clients=@{}; $tick=0
   $quit = $false
   while(-not $quit){
-    for($w=0;$w -lt 6;$w++){ Start-Sleep -Milliseconds 500; if(Test-Path $stopFile){ $quit = $true; break } }
+    for($w=0;$w -lt 15;$w++){ Start-Sleep -Milliseconds 200; if(Test-Path $stopFile){ $quit = $true; break } }
     if($quit){ break }
     $tick++
     $t = (Get-Date).ToString('HH:mm:ss')
@@ -358,6 +358,9 @@ try {
 } finally {
   if($p -ne $null){ try { $p.Stop() } catch {} }
   if($tm -ne $null){ try { $t2 = $asTask.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]).Invoke($null, @($tm.StopTetheringAsync())); $t2.Wait(10000) | Out-Null; Write-Output ('LOG mobile hotspot off: ' + $t2.Result.Status + ' ' + $t2.Result.AdditionalErrorMessage) } catch { Write-Output ('LOG mobile hotspot off failed: ' + $_.Exception.Message) } }
+  if($m -ne $null){
+    try { foreach($c3 in $m.EnumEveryConnection){ $g3=$m.INetSharingConfigurationForINetConnection.Invoke($c3); if($g3.SharingEnabled){ $g3.DisableSharing() } }; Write-Output 'LOG sharing off' } catch {}
+  }
   Remove-Item $stopFile -Force -ErrorAction SilentlyContinue
 }
 ";
@@ -448,6 +451,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
         // adapter on the owner's PC (no address -> no limiter, no device list).
         volatile string hotspotName, hotspotIpText, hotspotScope;
         bool startedMobile;
+        volatile bool sharingOff;   // the service turned sharing off while stopping
 
         void NoteHotspot(string line)
         {
@@ -517,15 +521,6 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             return fallback;
         }
 
-        public static string Subnet24()
-        {
-            NetworkInterface ni = FindHotspotAdapter();
-            IPAddress ip = ni == null ? null : GetIPv4(ni);
-            if (ip == null) return "192.168.137.0/24";
-            byte[] b = ip.GetAddressBytes();
-            return b[0] + "." + b[1] + "." + b[2] + ".0/24";
-        }
-
         // ---------- start / stop ----------
         // Returns null on success, otherwise an error message.
         // Diagnostics of the last start, %AppData%\ModemHotspot.log (Settings > Diagnostics log).
@@ -548,7 +543,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
 
         public string Start(string ssid, string pass, string modem, bool mobile, Action pump)
         {
-            hotspotName = null; hotspotIpText = null; hotspotScope = null; startedMobile = mobile; ttlNoted = false;
+            hotspotName = null; hotspotIpText = null; hotspotScope = null; startedMobile = mobile; ttlNoted = false; ttlFailed = false;
             lock (lk)
             {
                 svcMsg = null;
@@ -567,7 +562,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                 if (e.Data == null) return;
                 lock (lk)
                 {
-                    if (e.Data.StartsWith("LOG ")) { log.Add(e.Data.Substring(4)); NoteHotspot(e.Data.Substring(4)); }
+                    if (e.Data.StartsWith("LOG ")) { log.Add(e.Data.Substring(4)); NoteHotspot(e.Data.Substring(4)); if (e.Data == "LOG sharing off") sharingOff = true; }
                     else if (e.Data.StartsWith("READY") || e.Data.StartsWith("ERR")) svcMsg = e.Data;
                 }
                 if (Running && e.Data.StartsWith("LOG ")) WriteLog();   // watcher lines while the hotspot runs
@@ -616,8 +611,10 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             if (ip == null) { GuardError = "Hotspot network address not found."; return GuardError; }
             byte[] b = ip.GetAddressBytes();
             string pre = b[0] + "." + b[1] + "." + b[2] + ".";
+            string before = GuardError;
             GuardError = Guard.Start(pre + "1", pre + "254", ip.ToString());
-            Log(GuardError == null ? "Site guard: on" : "Site guard: failed - " + GuardError);
+            if (GuardError == null) Log("Site guard: on");
+            else if (GuardError != before) Log("Site guard: failed - " + GuardError);   // once, not on every retry
             return GuardError;
         }
 
@@ -625,12 +622,12 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
         public readonly TtlRepair TtlFix = new TtlRepair();
         string shareFrom;   // the internet adapter of the running hotspot
 
-        bool ttlNoted;
+        bool ttlNoted, ttlFailed;
 
         // Called every few seconds: starts what could not start yet (the hotspot address can come late).
         public void Retry()
         {
-            if (Running && !TtlFix.Running && shareFrom != null) StartTtlRepair(shareFrom);
+            if (Running && !TtlFix.Running && !ttlFailed && shareFrom != null) StartTtlRepair(shareFrom);
         }
 
         void StartTtlRepair(string modem)
@@ -649,8 +646,9 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                 TtlFix.FirstRepair = delegate(string line) { Log(line); };
                 string err = TtlFix.Start(idx, wanIp.ToString(), pre + "1", pre + "254");
                 Log(err == null ? "TTL repair: watching " + modem + " (only replies with TTL 0 or 1)" : "TTL repair: failed - " + err);
+                ttlFailed = err != null;
             }
-            catch (Exception ex) { Log("TTL repair: failed - " + ex.Message); }
+            catch (Exception ex) { Log("TTL repair: failed - " + ex.Message); ttlFailed = true; }
         }
 
         // Asks the service to stop by itself (its clean-up turns Mobile Hotspot off), then kills it if it hangs.
@@ -700,8 +698,9 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             }
             if (Guard.Running) { Log("Site guard: " + Guard.Blocked + " lookups blocked this session."); Guard.Stop(); }
             Shaper.Stop();
+            sharingOff = false;
             StopSvc();
-            ResetSharing();
+            if (!sharingOff) ResetSharing();   // the service could not clean up by itself
             Running = false;
         }
 
@@ -733,9 +732,10 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                     }
             }
             catch { }
+            string before = ShaperError;
             ShaperError = Shaper.Start(pre + "1", pre + "254", ip.ToString(), wanIdx, wanIp);
             if (ShaperError == null) Log("Speed limiter: on, hotspot " + ip + (wanIdx > 0 ? ", downloads at " + shareFrom + " " + wanIp : ""));
-            else Log("Speed limiter: failed - " + ShaperError);
+            else if (ShaperError != before) Log("Speed limiter: failed - " + ShaperError);   // once, not on every retry
             return ShaperError;
         }
 
