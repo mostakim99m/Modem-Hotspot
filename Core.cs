@@ -286,7 +286,7 @@ try {
   $ip=$null
   $pre3 = ($scope -split '\.')[0..2] -join '.'
   function InScope(){ Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like ($pre3 + '.*') } | Select-Object -First 1 }
-  for($i=0;$i -lt ($(if($mobile){40}else{10})) -and -not $ip;$i++){
+  for($i=0;$i -lt ($(if($mobile){20}else{10})) -and -not $ip;$i++){
     $ip = HotspotIp $priv
     if(-not $ip -and $mobile){
       # Windows' Mobile Hotspot may put the address on another adapter than the one that came up
@@ -295,7 +295,7 @@ try {
     }
     if(-not $ip){ Start-Sleep -Milliseconds 500 }
   }
-  if(-not $ip -and -not $mobile){
+  if(-not $ip){
     if(EnsureIp $priv){ Start-Sleep -Seconds 1; $ip = HotspotIp $priv; Write-Output ('LOG hotspot address was missing, added ' + $scope + ' -> now ' + $ip) }
   }
   Write-Output ('LOG hotspot address: ' + $ip + ' (ICS scope ' + $scope + ')')
@@ -342,6 +342,7 @@ try {
     if(-not $ip){
       $ip = HotspotIp $priv
       if(-not $ip){ $o = InScope; if($o){ $priv = $o.InterfaceAlias; $ip = $o.IPAddress; Write-Output ('LOG hotspot adapter (has the address): ' + $priv) } }
+      if(-not $ip -and $mobile -and (EnsureIp $priv)){ Start-Sleep -Milliseconds 500; $ip = HotspotIp $priv; if($ip){ Write-Output ('LOG ' + $t + ' hotspot address was missing, added ' + $scope) } }
       if($ip){ Write-Output ('LOG hotspot address: ' + $ip + ' (came later)') }
     }
     if($tick % 2 -eq 0){

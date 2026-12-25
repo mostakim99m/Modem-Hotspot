@@ -255,7 +255,7 @@ namespace ModemHotspot
         {
             Stop();
             lock (flowLk) flows.Clear();
-            cUp = cDownLocal = cWan = cWanMapped = cFwd = cHeld = cDrop = cWanUp = cWanUpMapped = 0;
+            cUp = cDownLocal = cWan = cWanMapped = cFwd = cHeld = cDrop = cWanUp = cWanUpMapped = cV6 = cV6Bytes = 0;
             List<int> paths = new List<int>();
             netFirst = ToUint(first); netLast = ToUint(last); hostIp = ToUint(host);
             string range = "{0} >= " + first + " and {0} <= " + last + " and {0} != " + host;
@@ -290,6 +290,13 @@ namespace ModemHotspot
                     // to learn which device talks to which server
                     IntPtr f = WinDivert.WinDivertOpen("ip and " + string.Format(range, "ip.SrcAddr"), WinDivert.LayerNetworkForward, 0, WinDivert.FlagSniff);
                     if (f != WinDivert.Invalid) { handles.Add(f); paths.Add(2); }
+                }
+                {
+                    // IPv6 that Windows forwards for the devices would pass every limit (all the paths above are
+                    // IPv4). It is taken and never sent on, so the devices use IPv4. Nothing is reinjected at the
+                    // forward layer, so the sharing NAT is not disturbed.
+                    IntPtr v6 = WinDivert.WinDivertOpen("ipv6", WinDivert.LayerNetworkForward, 0, 0);
+                    if (v6 != WinDivert.Invalid) { handles.Add(v6); paths.Add(4); }
                 }
             }
             catch (DllNotFoundException) { Stop(); return "WinDivert.dll was not found next to the program."; }
@@ -404,6 +411,7 @@ namespace ModemHotspot
             return "device packets " + Interlocked.Read(ref cUp) + ", replies at the internet adapter " + Interlocked.Read(ref cWan) +
                 " (" + Interlocked.Read(ref cWanMapped) + " matched to a device), replies after sharing " + Interlocked.Read(ref cDownLocal) +
                 ", forwarded " + Interlocked.Read(ref cFwd) + ", connections known " + n + (wanPath ? "" : " (no internet-adapter path)") +
+                "; IPv6 stopped " + Interlocked.Read(ref cV6) + " (" + Interlocked.Read(ref cV6Bytes) / 1024 + " KB)" +
                 "; slowed " + Interlocked.Read(ref cHeld) + ", dropped " + Interlocked.Read(ref cDrop) + "; " + Limits();
         }
 
@@ -476,9 +484,12 @@ namespace ModemHotspot
                 bool held = false;
                 for (int i = 0; i < n && off + 20 <= len; i++)
                 {
-                    int plen = (buf[off] >> 4) == 4 ? (buf[off + 2] << 8) | buf[off + 3] : (int)len - off;
+                    int plen = (buf[off] >> 4) == 4 ? (buf[off + 2] << 8) | buf[off + 3]
+                        : (buf[off] >> 4) == 6 && off + 40 <= len ? 40 + ((buf[off + 4] << 8) | buf[off + 5]) : (int)len - off;
                     if (plen < 20 || off + plen > len) plen = (int)len - off;
-                    int v = path == 2 ? Watch(buf, off, plen) : Classify(h, buf, off, plen, addr, i * A, path);   // 0 pass, 1 held, 2 dropped
+                    int v = path == 2 ? Watch(buf, off, plen)
+                        : path == 4 ? V6(plen)
+                        : Classify(h, buf, off, plen, addr, i * A, path);   // 0 pass, 1 held, 2 dropped
                     if (v == 0)
                     {
                         Buffer.BlockCopy(buf, off, outBuf, outLen, plen);
@@ -492,6 +503,9 @@ namespace ModemHotspot
                 if (held) wake.Set();
             }
         }
+
+        long cV6, cV6Bytes;
+        int V6(int len) { Interlocked.Increment(ref cV6); Interlocked.Add(ref cV6Bytes, len); return 2; }
 
         // Forwarded device packets (sniffed copies): only learnt from.
         int Watch(byte[] buf, int off, int len)
