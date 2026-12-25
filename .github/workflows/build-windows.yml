@@ -196,6 +196,7 @@ jobs:
           Start-Sleep 8
           [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $bmp.Save("dist\settings.png")
+          "Theme=2" | Set-Content "$env:APPDATA\ModemHotspot.ini"   # these two in the dark theme
           foreach ($r in "stats", "sites") {
             Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
             $app = Start-Process "$dir\ModemHotspot.exe" -ArgumentList "--demo","--$r" -PassThru

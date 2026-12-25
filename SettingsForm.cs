@@ -19,40 +19,55 @@ namespace ModemHotspot
 
         public bool ThemeChanged;
 
+        Control host;   // where the helpers below put their controls (the page being built)
+        readonly List<Panel> pages = new List<Panel>();
+        readonly List<Label> tabs = new List<Label>();
+        Panel tabBar;
+
         public SettingsForm(Settings cfg, string limiterStatus, Dictionary<string, string> knownNames, Icon icon, UsageStore usage, SiteLog sites)
         {
             this.cfg = cfg;
             this.knownNames = knownNames;
             Text = "Settings";
             if (icon != null) Icon = icon;
-            int w = Ui.S(780);
-            ClientSize = new Size(w, Ui.S(600));
-            int x = Ui.S(20), cw = Ui.S(350), y = Ui.S(14);
-            int x2 = x + cw + Ui.S(40), y2 = Ui.S(14);
+            int w = Ui.S(440), x = Ui.S(20), cw = w - 2 * x;
+            int top = Ui.S(52);
+            string[] tabNames = { "General", "Hotspot", "Protection", "Devices" };
 
-            // ----- left column -----
+            // tab strip: page names, the selected one in the accent colour with a bar under it
+            int tx = x;
+            for (int i = 0; i < tabNames.Length; i++)
+            {
+                Label t = new Label(); t.Text = tabNames[i]; t.AutoSize = true; t.Cursor = Cursors.Hand;
+                t.Font = new Font("Segoe UI Semibold", 10f);
+                t.Location = new Point(tx, Ui.S(16));
+                int idx = i;
+                t.Click += delegate { ShowPage(idx); };
+                Controls.Add(t); tabs.Add(t);
+                tx += TextRenderer.MeasureText(tabNames[i], t.Font).Width + Ui.S(18);
+            }
+            tabBar = new Panel(); tabBar.Height = Ui.S(3);
+            Controls.Add(tabBar);
+            Panel line = new Panel(); line.SetBounds(0, top - Ui.S(8), w, 1); line.Tag = "line";
+            Controls.Add(line);
+
+            int[] heights = new int[tabNames.Length];
+            int y;
+
+            // ----- General -----
+            host = NewPage(top, w);
+            y = Ui.S(4);
             y = Head("Startup", x, y);
             chkWindows = Check("Start with Windows", cfg.StartWithWindows, x, ref y);
-            chkMinimized = Check("Start hidden in the tray when Windows starts", cfg.StartMinimized, x + Ui.S(20), ref y);
+            chkMinimized = Check("Start hidden in the tray", cfg.StartMinimized, x + Ui.S(20), ref y);
             chkAuto = Check("Turn on the hotspot when the app opens", cfg.AutoStart, x, ref y);
             chkWindows.CheckedChanged += delegate { chkMinimized.Enabled = chkWindows.Checked; };
             chkMinimized.Enabled = chkWindows.Checked;
-
             y = Head("Window", x, y + Ui.S(8));
-            chkTray = Check("Keep running in the tray when the window is closed", cfg.CloseToTray, x, ref y);
+            chkTray = Check("Keep running in the tray when closed", cfg.CloseToTray, x, ref y);
             chkNotify = Check("Show a message when a device connects", cfg.Notify, x, ref y);
             cmbTheme = Combo("Theme", new string[] { "Follow Windows", "Light", "Dark" }, cfg.Theme, x, ref y, cw);
-
-            y = Head("Hotspot", x, y + Ui.S(8));
-            cmbMode = Combo("Hotspot type", new string[] { "Wi-Fi Direct", "Mobile Hotspot" }, cfg.Mode, x, ref y, cw);
-            Note("Wi-Fi Direct also works with USB modems. Mobile Hotspot is Windows' own (up to 8 devices).", x, ref y, cw);
-
-            y = Head("Speed limit for each device", x, y + Ui.S(10));
-            cmbDown = LimitCombo("Download", cfg.DownKbps, x, ref y, cw);
-            cmbUp = LimitCombo("Upload", cfg.UpKbps, x, ref y, cw);
-            Note(limiterStatus, x, ref y, cw);
-
-            y = Head("Power saving", x, y + Ui.S(10));
+            y = Head("Power saving", x, y + Ui.S(8));
             string[] offs = new string[OffMinutes.Length];
             int offIdx = 0;
             for (int i = 0; i < OffMinutes.Length; i++)
@@ -61,11 +76,14 @@ namespace ModemHotspot
                 if (OffMinutes[i] == cfg.AutoOffMin) offIdx = i;
             }
             cmbOff = Combo("Turn off with no devices", offs, offIdx, x, ref y, cw);
+            heights[0] = y;
 
-            // ----- right column -----
-            y2 = Head("Protection", x2, y2);
-            chkAds = Check("Block ads (on every connected device)", cfg.AdBlock, x2, ref y2);
-            chkSocial = Check("Block social networks (Facebook, TikTok, Instagram...)", cfg.BlockSocial, x2, ref y2);
+            // ----- Hotspot -----
+            host = NewPage(top, w);
+            y = Ui.S(4);
+            y = Head("Hotspot", x, y);
+            cmbMode = Combo("Hotspot type", new string[] { "Wi-Fi Direct", "Mobile Hotspot" }, cfg.Mode, x, ref y, cw);
+            Note("Wi-Fi Direct also works with USB modems. Mobile Hotspot is Windows' own (up to 8 devices).", x, ref y, cw);
             string[] maxNames = new string[MaxDevices.Length];
             int maxIdx = 0;
             for (int i = 0; i < MaxDevices.Length; i++)
@@ -73,39 +91,62 @@ namespace ModemHotspot
                 maxNames[i] = MaxDevices[i] == 0 ? "No limit" : MaxDevices[i] + (MaxDevices[i] == 1 ? " device" : " devices");
                 if (MaxDevices[i] == cfg.MaxClients) maxIdx = i;
             }
-            cmbMax = Combo("Maximum devices", maxNames, maxIdx, x2, ref y2, cw);
+            cmbMax = Combo("Maximum devices", maxNames, maxIdx, x, ref y, cw);
+            y = Head("Speed limit for each device", x, y + Ui.S(8));
+            cmbDown = LimitCombo("Download", cfg.DownKbps, x, ref y, cw);
+            cmbUp = LimitCombo("Upload", cfg.UpKbps, x, ref y, cw);
+            Note(limiterStatus, x, ref y, cw);
+            heights[1] = y;
 
-            y2 = Head("Statistics and logs", x2, y2 + Ui.S(8));
-            chkUsage = Check("Count the data each device uses", cfg.CountUsage, x2, ref y2);
-            chkSites = Check("Keep a list of sites visited by each device", cfg.LogSites, x2, ref y2);
-            Button bStats = new Button(); bStats.Text = "Usage statistics"; bStats.SetBounds(x2, y2 + Ui.S(2), Ui.S(140), Ui.S(28));
-            Button bSites = new Button(); bSites.Text = "Sites visited"; bSites.SetBounds(x2 + Ui.S(148), y2 + Ui.S(2), Ui.S(120), Ui.S(28));
+            // ----- Protection -----
+            host = NewPage(top, w);
+            y = Ui.S(4);
+            y = Head("Protection", x, y);
+            chkAds = Check("Block ads on every device", cfg.AdBlock, x, ref y);
+            chkSocial = Check("Block social networks (Facebook, TikTok...)", cfg.BlockSocial, x, ref y);
+            y = Head("Statistics and logs", x, y + Ui.S(8));
+            chkUsage = Check("Count the data each device uses", cfg.CountUsage, x, ref y);
+            chkSites = Check("Keep a list of sites visited", cfg.LogSites, x, ref y);
+            Button bStats = new Button(); bStats.Text = "Usage statistics"; bStats.SetBounds(x, y + Ui.S(4), Ui.S(140), Ui.S(30));
+            Button bSites = new Button(); bSites.Text = "Sites visited"; bSites.SetBounds(x + Ui.S(148), y + Ui.S(4), Ui.S(120), Ui.S(30));
             bStats.Click += delegate { using (StatsForm f = new StatsForm(usage, cfg, knownNames)) f.ShowDialog(this); };
             bSites.Click += delegate { sites.Flush(); using (SitesForm f = new SitesForm(cfg, knownNames)) f.ShowDialog(this); };
-            Controls.Add(bStats); Controls.Add(bSites);
-            y2 += Ui.S(38);
+            host.Controls.Add(bStats); host.Controls.Add(bSites);
+            y += Ui.S(42);
+            heights[2] = y;
 
-            y2 = Head("Saved devices (blocked, renamed or with their own limit)", x2, y2 + Ui.S(8));
+            // ----- Devices -----
+            host = NewPage(top, w);
+            y = Ui.S(4);
+            y = Head("Saved devices", x, y);
+            Note("Devices you blocked, renamed or gave their own limit.", x, ref y, cw);
+            y -= Ui.S(14);
             lstDevices = new ListBox();
-            lstDevices.SetBounds(x2, y2, cw, Ui.S(110));
+            lstDevices.SetBounds(x, y, cw, Ui.S(150));
             lstDevices.IntegralHeight = false;
-            Controls.Add(lstDevices);
-            y2 += Ui.S(116);
-            Button unblock = new Button(); unblock.Text = "Unblock"; unblock.SetBounds(x2, y2, Ui.S(96), Ui.S(28));
-            Button forget = new Button(); forget.Text = "Forget"; forget.SetBounds(x2 + Ui.S(104), y2, Ui.S(96), Ui.S(28));
+            host.Controls.Add(lstDevices);
+            y += Ui.S(158);
+            Button unblock = new Button(); unblock.Text = "Unblock"; unblock.SetBounds(x, y, Ui.S(96), Ui.S(30));
+            Button forget = new Button(); forget.Text = "Forget"; forget.SetBounds(x + Ui.S(104), y, Ui.S(96), Ui.S(30));
             unblock.Click += delegate { EditSelected(false); };
             forget.Click += delegate { EditSelected(true); };
-            Controls.Add(unblock); Controls.Add(forget);
+            host.Controls.Add(unblock); host.Controls.Add(forget);
+            y += Ui.S(38);
+            heights[3] = y;
             FillDevices();
 
-            ClientSize = new Size(w, Math.Max(y, y2 + Ui.S(28)) + Ui.S(70));
+            int pageH = 0;
+            foreach (int h in heights) pageH = Math.Max(pageH, h);
+            foreach (Panel pg in pages) pg.Height = pageH;
+            host = this;
+            ClientSize = new Size(w, top + pageH + Ui.S(64));
 
             LinkLabel about = new LinkLabel(); about.Text = "About"; about.AutoSize = true;
             about.Location = new Point(x, ClientSize.Height - Ui.S(38));
             about.LinkClicked += delegate { using (AboutForm f = new AboutForm(Icon)) f.ShowDialog(this); };
             Controls.Add(about);
             LinkLabel diag = new LinkLabel(); diag.Text = "Diagnostics log"; diag.AutoSize = true;
-            diag.Location = new Point(x + Ui.S(60), ClientSize.Height - Ui.S(38));
+            diag.Location = new Point(x + Ui.S(52), ClientSize.Height - Ui.S(38));
             diag.LinkClicked += delegate
             {
                 if (System.IO.File.Exists(HotspotEngine.LogPath)) System.Diagnostics.Process.Start("notepad.exe", "\"" + HotspotEngine.LogPath + "\"");
@@ -114,13 +155,35 @@ namespace ModemHotspot
             Controls.Add(diag);
 
             Button save = new Button(); save.Text = "Save"; save.Tag = "primary";
-            save.SetBounds(w - x - Ui.S(176), ClientSize.Height - Ui.S(46), Ui.S(84), Ui.S(32));
+            save.SetBounds(w - x - Ui.S(168), ClientSize.Height - Ui.S(46), Ui.S(80), Ui.S(32));
             save.Click += delegate { SaveAndClose(); };
             Button cancel = new Button(); cancel.Text = "Cancel"; cancel.DialogResult = DialogResult.Cancel;
-            cancel.SetBounds(w - x - Ui.S(84), ClientSize.Height - Ui.S(46), Ui.S(84), Ui.S(32));
+            cancel.SetBounds(w - x - Ui.S(80), ClientSize.Height - Ui.S(46), Ui.S(80), Ui.S(32));
             Controls.Add(save); Controls.Add(cancel);
             AcceptButton = save; CancelButton = cancel;
             Style(this);
+            line.BackColor = Pal.Border;
+            tabBar.BackColor = Pal.Accent;
+            ShowPage(0);
+        }
+
+        Panel NewPage(int top, int w)
+        {
+            Panel p = new Panel(); p.SetBounds(0, top, w, Ui.S(400));
+            Controls.Add(p); pages.Add(p);
+            return p;
+        }
+
+        void ShowPage(int i)
+        {
+            for (int k = 0; k < pages.Count; k++)
+            {
+                pages[k].Visible = k == i;
+                tabs[k].ForeColor = k == i ? Pal.Accent : Pal.Sub;
+            }
+            Label t = tabs[i];
+            tabBar.SetBounds(t.Left, t.Bottom + Ui.S(4), t.Width, Ui.S(3));
+            tabBar.BringToFront();
         }
 
         int Head(string text, int x, int y)
@@ -128,7 +191,7 @@ namespace ModemHotspot
             Label l = new Label(); l.Text = text; l.Tag = "head"; l.AutoSize = true;
             l.Font = new Font("Segoe UI Semibold", 9.75f);
             l.Location = new Point(x, y);
-            Controls.Add(l);
+            host.Controls.Add(l);
             return y + Ui.S(26);
         }
 
@@ -136,7 +199,7 @@ namespace ModemHotspot
         {
             CheckBox c = new CheckBox(); c.Text = text; c.Checked = value; c.AutoSize = true;
             c.Location = new Point(x, y);
-            Controls.Add(c);
+            host.Controls.Add(c);
             y += Ui.S(26);
             return c;
         }
@@ -144,12 +207,12 @@ namespace ModemHotspot
         ComboBox Combo(string label, string[] items, int index, int x, ref int y, int cw)
         {
             Label l = new Label(); l.Text = label; l.AutoSize = true; l.Location = new Point(x, y + Ui.S(4));
-            Controls.Add(l);
+            host.Controls.Add(l);
             ComboBox c = new ComboBox(); c.DropDownStyle = ComboBoxStyle.DropDownList;
             c.Items.AddRange(items);
             c.SelectedIndex = Math.Max(0, Math.Min(items.Length - 1, index));
             c.SetBounds(x + cw - Ui.S(170), y, Ui.S(170), Ui.S(26));
-            Controls.Add(c);
+            host.Controls.Add(c);
             y += Ui.S(32);
             return c;
         }
@@ -178,7 +241,7 @@ namespace ModemHotspot
             if (string.IsNullOrEmpty(text)) return;
             Label l = new Label(); l.Text = text; l.Tag = "sub";
             l.SetBounds(x, y, cw, Ui.S(34));
-            Controls.Add(l);
+            host.Controls.Add(l);
             y += Ui.S(36);
         }
 

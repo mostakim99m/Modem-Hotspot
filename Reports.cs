@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace ModemHotspot
@@ -30,9 +31,40 @@ namespace ModemHotspot
                 ColumnHeader h = lv.Columns.Add((string)columns[i], Ui.S((int)columns[i + 1]));
                 if (i > 0 && ((string)columns[i]).StartsWith(" ")) h.TextAlign = HorizontalAlignment.Right;
             }
+            // Column headers in the app's colours (Windows draws them white even in dark mode).
+            lv.OwnerDraw = true;
+            lv.DrawColumnHeader += delegate(object o, DrawListViewColumnHeaderEventArgs e)
+            {
+                using (SolidBrush b = new SolidBrush(Pal.Card)) e.Graphics.FillRectangle(b, e.Bounds);
+                using (Pen p = new Pen(Pal.Border)) e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                    (e.Header.TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left);
+                Rectangle r = new Rectangle(e.Bounds.X + Ui.S(6), e.Bounds.Y, e.Bounds.Width - Ui.S(12), e.Bounds.Height);
+                TextRenderer.DrawText(e.Graphics, e.Header.Text.Trim(), lv.Font, r, Pal.Sub, f);
+            };
+            lv.DrawItem += delegate(object o, DrawListViewItemEventArgs e) { e.DrawDefault = true; };
+            lv.DrawSubItem += delegate(object o, DrawListViewSubItemEventArgs e) { e.DrawDefault = true; };
+            // dark scroll bars and the header area right of the last column
+            lv.HandleCreated += delegate
+            {
+                if (!Pal.Dark) return;
+                try
+                {
+                    SetWindowTheme(lv.Handle, "DarkMode_Explorer", null);
+                    IntPtr header = SendMessage(lv.Handle, 0x101F, IntPtr.Zero, IntPtr.Zero);   // LVM_GETHEADER
+                    if (header != IntPtr.Zero) SetWindowTheme(header, "DarkMode_ItemsView", null);
+                }
+                catch { }
+            };
             parent.Controls.Add(lv);
             return lv;
         }
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        static extern int SetWindowTheme(IntPtr hwnd, string app, string idList);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
     }
 
     // Data used per device: today, yesterday, last 7 days, this month, last month, this year.
@@ -134,6 +166,7 @@ namespace ModemHotspot
         readonly Dictionary<string, string> known;
         readonly TextBox txtFilter;
         readonly CheckBox chkBlocked;
+        readonly ComboBox cmbDate;
         readonly ListView lv;
         readonly Label lblCount;
         List<string[]> rows = new List<string[]>();
@@ -148,16 +181,20 @@ namespace ModemHotspot
 
             Label l = new Label(); l.Text = "Search"; l.AutoSize = true; l.Location = new Point(x, Ui.S(20));
             Controls.Add(l);
-            txtFilter = new TextBox(); txtFilter.SetBounds(x + Ui.S(60), Ui.S(16), Ui.S(240), Ui.S(26));
+            txtFilter = new TextBox(); txtFilter.SetBounds(x + Ui.S(60), Ui.S(16), Ui.S(200), Ui.S(26));
             txtFilter.TextChanged += delegate { Fill(); };
             Controls.Add(txtFilter);
+            cmbDate = new ComboBox(); cmbDate.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbDate.SetBounds(x + Ui.S(272), Ui.S(16), Ui.S(150), Ui.S(26));
+            cmbDate.SelectedIndexChanged += delegate { Fill(); };
+            Controls.Add(cmbDate);
             chkBlocked = new CheckBox(); chkBlocked.Text = "Only blocked"; chkBlocked.AutoSize = true;
-            chkBlocked.Location = new Point(x + Ui.S(316), Ui.S(18));
+            chkBlocked.Location = new Point(x + Ui.S(436), Ui.S(18));
             chkBlocked.CheckedChanged += delegate { Fill(); };
             Controls.Add(chkBlocked);
 
             lv = Names.List(this, new Rectangle(x, Ui.S(54), w - 2 * x, Ui.S(380)),
-                "Time", 130, "Device", 150, "Site", 300, "", 70);
+                "Time", 130, "Device", 150, "Site", 290, "", 70);
 
             lblCount = new Label(); lblCount.AutoSize = true; lblCount.Tag = "sub"; lblCount.Location = new Point(x, Ui.S(442));
             Controls.Add(lblCount);
@@ -182,7 +219,22 @@ namespace ModemHotspot
 
         void Reload()
         {
-            rows = SiteLog.Read(5000);
+            rows = SiteLog.Read(20000);
+            // dates that have entries, newest first
+            string keep = cmbDate.SelectedIndex > 0 ? (string)cmbDate.SelectedItem : null;
+            List<string> dates = new List<string>();
+            foreach (string[] p in rows)
+            {
+                string d = p[0].Length >= 10 ? p[0].Substring(0, 10) : p[0];
+                if (dates.Count == 0 || dates[dates.Count - 1] != d) { if (!dates.Contains(d)) dates.Add(d); }
+            }
+            cmbDate.BeginUpdate();
+            cmbDate.Items.Clear();
+            cmbDate.Items.Add("All dates");
+            foreach (string d in dates) cmbDate.Items.Add(d);
+            int sel = keep != null ? cmbDate.Items.IndexOf(keep) : 0;
+            cmbDate.SelectedIndex = sel < 0 ? 0 : sel;
+            cmbDate.EndUpdate();
             Fill();
         }
 
@@ -196,6 +248,7 @@ namespace ModemHotspot
             {
                 bool blocked = p.Length > 4 && p[4] == "blocked";
                 if (chkBlocked.Checked && !blocked) continue;
+                if (cmbDate.SelectedIndex > 0 && !p[0].StartsWith((string)cmbDate.SelectedItem)) continue;
                 string dev = Names.Of(cfg, known, p[2]);
                 if (dev == "Device") dev = p[1];
                 if (f.Length > 0 && p[3].IndexOf(f, StringComparison.OrdinalIgnoreCase) < 0 && dev.IndexOf(f, StringComparison.OrdinalIgnoreCase) < 0) continue;
