@@ -162,6 +162,16 @@ namespace ModemHotspot
             host.Controls.Add(adev);
             y += Ui.S(28);
             Note("Speed limits use WinDivert (LGPL v3).", x, ref y, cw);
+            // the log of the last hotspot session, for finding problems
+            LinkLabel diag = new LinkLabel(); diag.Text = "Diagnostics log"; diag.AutoSize = true;
+            diag.Location = new Point(x, y);
+            diag.LinkClicked += delegate
+            {
+                if (System.IO.File.Exists(HotspotEngine.LogPath)) System.Diagnostics.Process.Start("notepad.exe", "\"" + HotspotEngine.LogPath + "\"");
+                else MessageForm.Tell(this, "No log yet. Turn the hotspot on once.");
+            };
+            host.Controls.Add(diag);
+            y += Ui.S(26);
             heights[4] = y;
 
             int pageH = 0;
@@ -170,14 +180,6 @@ namespace ModemHotspot
             host = this;
             ClientSize = new Size(w, top + pageH + Ui.S(64));
 
-            LinkLabel diag = new LinkLabel(); diag.Text = "Diagnostics log"; diag.AutoSize = true;
-            diag.Location = new Point(x, ClientSize.Height - Ui.S(38));
-            diag.LinkClicked += delegate
-            {
-                if (System.IO.File.Exists(HotspotEngine.LogPath)) System.Diagnostics.Process.Start("notepad.exe", "\"" + HotspotEngine.LogPath + "\"");
-                else MessageForm.Tell(this, "No log yet. Turn the hotspot on once.");
-            };
-            Controls.Add(diag);
 
             Button save = new Button(); save.Text = "Save"; save.Tag = "primary";
             save.SetBounds(w - x - Ui.S(168), ClientSize.Height - Ui.S(46), Ui.S(80), Ui.S(32));
