@@ -9,6 +9,57 @@ using Microsoft.Win32;
 namespace ModemHotspot
 {
     // ---------------- theme ----------------
+    // A flat drop-down list draws its arrow button in system colours (white in the dark theme).
+    // This paints the button again in the app's colours after Windows has drawn the control.
+    class ComboArrow : NativeWindow
+    {
+        readonly ComboBox box;
+
+        ComboArrow(ComboBox box)
+        {
+            this.box = box;
+            AssignHandle(box.Handle);
+            box.HandleDestroyed += delegate { ReleaseHandle(); };
+        }
+
+        public static void Attach(ComboBox box)
+        {
+            if ("arrow".Equals(box.AccessibleDefaultActionDescription)) return;   // once per box
+            box.AccessibleDefaultActionDescription = "arrow";
+            if (box.IsHandleCreated) new ComboArrow(box);
+            else box.HandleCreated += delegate { new ComboArrow(box); };
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == 0x000F || m.Msg == 0x0085 || m.Msg == 0x0014) Paint();   // WM_PAINT, WM_NCPAINT, WM_ERASEBKGND
+        }
+
+        void Paint()
+        {
+            try
+            {
+                int w = box.Width, h = box.Height;
+                int bw = SystemInformation.VerticalScrollBarWidth + 2;
+                Rectangle r = new Rectangle(w - bw - 1, 1, bw, h - 2);
+                using (Graphics g = Graphics.FromHwnd(box.Handle))
+                {
+                    using (SolidBrush b = new SolidBrush(box.Enabled ? Pal.Input : Pal.Card)) g.FillRectangle(b, r);
+                    using (Pen p = new Pen(Pal.Border)) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    float cx = r.Left + r.Width / 2f, cy = h / 2f, a = Ui.S(4);
+                    using (Pen p = new Pen(box.Enabled ? Pal.Sub : Pal.Border, Ui.S(2) * 0.8f))
+                    {
+                        p.StartCap = p.EndCap = LineCap.Round;
+                        g.DrawLines(p, new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) });
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
     static class Pal
     {
         public static bool Dark;
@@ -573,7 +624,7 @@ namespace ModemHotspot
                     b.FlatAppearance.BorderColor = primary ? Pal.Accent : Pal.Border;
                 }
                 else if (c is TextBox) { ((TextBox)c).BorderStyle = BorderStyle.FixedSingle; c.BackColor = Pal.Input; c.ForeColor = Pal.Text; }
-                else if (c is ComboBox) { ((ComboBox)c).FlatStyle = FlatStyle.Flat; c.BackColor = Pal.Input; c.ForeColor = Pal.Text; }
+                else if (c is ComboBox) { ((ComboBox)c).FlatStyle = FlatStyle.Flat; c.BackColor = Pal.Input; c.ForeColor = Pal.Text; ComboArrow.Attach((ComboBox)c); }
                 else if (c is ListBox) { ((ListBox)c).BorderStyle = BorderStyle.FixedSingle; c.BackColor = Pal.Input; c.ForeColor = Pal.Text; }
                 else if (c is CheckBox) { ((CheckBox)c).FlatStyle = FlatStyle.Flat; c.ForeColor = Pal.Text; c.BackColor = root.BackColor; }
                 else if (c is LinkLabel) { LinkLabel l = (LinkLabel)c; l.LinkColor = l.ActiveLinkColor = l.VisitedLinkColor = Pal.Accent; l.BackColor = root.BackColor; }
