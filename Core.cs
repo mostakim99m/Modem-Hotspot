@@ -183,6 +183,9 @@ param([string]$Ssid,[string]$Pass,[string]$Pub,[string]$Mode)
 $ErrorActionPreference='Stop'
 $p=$null; $tm=$null
 $mobile = ($Mode -eq 'mobile')
+# The app asks for a clean stop by creating this file (so the clean-up below runs, Mobile Hotspot included).
+$stopFile = Join-Path $env:TEMP 'mh_stop.flag'
+Remove-Item $stopFile -Force -ErrorAction SilentlyContinue
 try {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
   $null=[Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]
@@ -311,8 +314,11 @@ try {
 
   # Watch the hotspot while it runs (log only what changes).
   $clients=@{}; $tick=0
-  while($true){
-    Start-Sleep -Seconds 3; $tick++
+  $quit = $false
+  while(-not $quit){
+    for($w=0;$w -lt 6;$w++){ Start-Sleep -Milliseconds 500; if(Test-Path $stopFile){ $quit = $true; break } }
+    if($quit){ break }
+    $tick++
     $t = (Get-Date).ToString('HH:mm:ss')
     $pa = Get-NetAdapter -Name $priv -IncludeHidden -ErrorAction SilentlyContinue
     if(-not $mobile -and (-not $pa -or $pa.Status -ne 'Up')){
@@ -350,7 +356,8 @@ try {
   exit 1
 } finally {
   if($p -ne $null){ try { $p.Stop() } catch {} }
-  if($tm -ne $null){ try { $t2 = $asTask.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]).Invoke($null, @($tm.StopTetheringAsync())); $t2.Wait(10000) | Out-Null } catch {} }
+  if($tm -ne $null){ try { $t2 = $asTask.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]).Invoke($null, @($tm.StopTetheringAsync())); $t2.Wait(10000) | Out-Null; Write-Output ('LOG mobile hotspot off: ' + $t2.Result.Status + ' ' + $t2.Result.AdditionalErrorMessage) } catch { Write-Output ('LOG mobile hotspot off failed: ' + $_.Exception.Message) } }
+  Remove-Item $stopFile -Force -ErrorAction SilentlyContinue
 }
 ";
 
@@ -644,6 +651,26 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             catch (Exception ex) { Log("TTL repair: failed - " + ex.Message); }
         }
 
+        // Asks the service to stop by itself (its clean-up turns Mobile Hotspot off), then kills it if it hangs.
+        void StopSvc()
+        {
+            Process p = svc;
+            if (p == null) return;
+            string flag = Path.Combine(Path.GetTempPath(), "mh_stop.flag");
+            try
+            {
+                if (!p.HasExited)
+                {
+                    File.WriteAllText(flag, "stop");
+                    p.WaitForExit(15000);
+                    if (p.HasExited) p.WaitForExit();   // lets the last output lines arrive
+                }
+            }
+            catch { }
+            KillSvc();
+            try { File.Delete(flag); } catch { }
+        }
+
         void KillSvc()
         {
             try { if (svc != null && !svc.HasExited) svc.Kill(); } catch { }
@@ -671,7 +698,7 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             }
             if (Guard.Running) { Log("Site guard: " + Guard.Blocked + " lookups blocked this session."); Guard.Stop(); }
             Shaper.Stop();
-            KillSvc();
+            StopSvc();
             ResetSharing();
             Running = false;
         }
