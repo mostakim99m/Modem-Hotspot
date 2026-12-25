@@ -226,8 +226,9 @@ namespace ModemHotspot
         // the device's own packets (remote address, port and protocol -> device).
         readonly object flowLk = new object();
         readonly Dictionary<ulong, uint> flows = new Dictionary<ulong, uint>();
-        volatile bool wanPath;
-        long cUp, cDownLocal, cWan, cWanMapped, cFwd;   // packets seen per path (diagnostics log)
+        volatile bool wanPath, wanUpPath;
+        long cWanUp, cWanUpMapped;
+        long cUp, cDownLocal, cWan, cWanMapped, cFwd, cHeld, cDrop;   // packets seen per path (diagnostics log)
 
         [DllImport("winmm.dll")] static extern int timeBeginPeriod(int ms);
         [DllImport("winmm.dll")] static extern int timeEndPeriod(int ms);
@@ -252,7 +253,7 @@ namespace ModemHotspot
         {
             Stop();
             lock (flowLk) flows.Clear();
-            cUp = cDownLocal = cWan = cWanMapped = cFwd = 0;
+            cUp = cDownLocal = cWan = cWanMapped = cFwd = cHeld = cDrop = cWanUp = cWanUpMapped = 0;
             List<int> paths = new List<int>();
             netFirst = ToUint(first); netLast = ToUint(last); hostIp = ToUint(host);
             string range = "{0} >= " + first + " and {0} <= " + last + " and {0} != " + host;
@@ -283,6 +284,17 @@ namespace ModemHotspot
                         WinDivert.WinDivertSetParam(w, WinDivert.ParamQueueTime, 200);
                         handles.Add(w); paths.Add(1); wanPath = true;
                     }
+                    // uploads of the devices, as they leave on the internet adapter after sharing (ICS hands
+                    // the forwarded packets straight to it, so the hotspot-side handle sees almost none)
+                    IntPtr o = WinDivert.WinDivertOpen("outbound and ip and ifIdx == " + wanIdx + " and ip.SrcAddr == " + wanIp + " and (tcp or udp)",
+                        WinDivert.LayerNetwork, -10, 0);
+                    if (o != WinDivert.Invalid)
+                    {
+                        WinDivert.WinDivertSetParam(o, WinDivert.ParamQueueLength, 16384);
+                        WinDivert.WinDivertSetParam(o, WinDivert.ParamQueueSize, 32u * 1024 * 1024);
+                        WinDivert.WinDivertSetParam(o, WinDivert.ParamQueueTime, 200);
+                        handles.Add(o); paths.Add(3); wanUpPath = true;
+                    }
                     // the devices' packets as Windows forwards them: only watched (sniff), never held,
                     // to learn which device talks to which server
                     IntPtr f = WinDivert.WinDivertOpen("ip and " + string.Format(range, "ip.SrcAddr"), WinDivert.LayerNetworkForward, 0, WinDivert.FlagSniff);
@@ -311,7 +323,7 @@ namespace ModemHotspot
 
         public void Stop()
         {
-            wanPath = false;
+            wanPath = false; wanUpPath = false;
             bool was = running;
             running = false;
             foreach (IntPtr h in handles) { try { WinDivert.WinDivertShutdown(h, 3); } catch { } }
@@ -399,8 +411,24 @@ namespace ModemHotspot
         {
             int n; lock (flowLk) n = flows.Count;
             return "device packets " + Interlocked.Read(ref cUp) + ", replies at the internet adapter " + Interlocked.Read(ref cWan) +
-                " (" + Interlocked.Read(ref cWanMapped) + " matched to a device), replies after sharing " + Interlocked.Read(ref cDownLocal) +
-                ", forwarded " + Interlocked.Read(ref cFwd) + ", connections known " + n + (wanPath ? "" : " (no internet-adapter path)");
+                " (" + Interlocked.Read(ref cWanMapped) + " matched to a device), uploads at the internet adapter " + Interlocked.Read(ref cWanUp) +
+                " (" + Interlocked.Read(ref cWanUpMapped) + " matched), replies after sharing " + Interlocked.Read(ref cDownLocal) +
+                ", forwarded " + Interlocked.Read(ref cFwd) + ", connections known " + n + (wanPath ? "" : " (no internet-adapter path)") +
+                "; slowed " + Interlocked.Read(ref cHeld) + ", dropped " + Interlocked.Read(ref cDrop) + "; " + Limits();
+        }
+
+        // Limits in force per device (diagnostics log).
+        string Limits()
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            lock (lk)
+            {
+                sb.Append("default ").Append(defDownBps / 1000).Append("/").Append(defUpBps / 1000).Append(" kbps");
+                foreach (Device d in devices.Values)
+                    sb.Append(", ").Append(ToStr(d.Ip)).Append(" ").Append(d.Down.Bps / 1000).Append("/").Append(d.Up.Bps / 1000)
+                      .Append(d.Blocked ? " blocked" : "").Append(" (").Append(d.Stats.BytesDown / 1048576).Append(" MB down)");
+            }
+            return sb.ToString();
         }
 
         static ulong FlowKey(int proto, uint ip, int port) { return ((ulong)proto << 48) | ((ulong)ip << 16) | (uint)port; }
@@ -424,6 +452,16 @@ namespace ModemHotspot
             int ihl = (b[off] & 15) * 4, proto = b[off + 9];
             if ((proto != 6 && proto != 17) || ihl + 4 > len) return 0;
             ulong key = FlowKey(proto, ToUint(b, off + 12), (b[off + ihl] << 8) | b[off + ihl + 1]);
+            uint c;
+            lock (flowLk) return flows.TryGetValue(key, out c) ? c : 0;
+        }
+
+        // The device an upload (leaving with this PC's address, after sharing) came from, or 0.
+        uint DeviceOfUpload(byte[] b, int off, int len)
+        {
+            int ihl = (b[off] & 15) * 4, proto = b[off + 9];
+            if ((proto != 6 && proto != 17) || ihl + 4 > len) return 0;
+            ulong key = FlowKey(proto, ToUint(b, off + 16), (b[off + ihl + 2] << 8) | b[off + ihl + 3]);
             uint c;
             lock (flowLk) return flows.TryGetValue(key, out c) ? c : 0;
         }
@@ -478,7 +516,8 @@ namespace ModemHotspot
         }
 
         // Decides one packet: 0 = send on now, 1 = held back by the speed limit, 2 = dropped.
-        // path 0: packets of the hotspot network; path 1: replies arriving on the internet adapter.
+        // path 0: packets of the hotspot network; path 1: replies arriving on the internet adapter;
+        // path 3: the devices' uploads leaving on the internet adapter.
         int Classify(IntPtr h, byte[] buf, int off, int len, byte[] addrs, int addrOff, int path)
         {
             if (len < 20 || (buf[off] >> 4) != 4) return 0;
@@ -493,12 +532,24 @@ namespace ModemHotspot
                 Interlocked.Increment(ref cWanMapped);
                 up = false;
             }
+            else if (path == 3)
+            {
+                Interlocked.Increment(ref cWanUp);
+                ip = DeviceOfUpload(buf, off, len);
+                if (ip == 0) return 0;                       // this PC's own traffic
+                Interlocked.Increment(ref cWanUpMapped);
+                up = true;
+            }
             else
             {
                 up = src >= netFirst && src <= netLast && src != hostIp;
                 ip = up ? src : dst;
                 if (!up && !(dst >= netFirst && dst <= netLast && dst != hostIp)) return 0;
-                if (up) { Interlocked.Increment(ref cUp); Learn(buf, off, len, src); }
+                if (up)
+                {
+                    Interlocked.Increment(ref cUp); Learn(buf, off, len, src);
+                    if (wanUpPath) { lock (lk) { Device dd; if (devices.TryGetValue(src, out dd) && dd.Blocked) return 2; } return 0; }   // limited at the internet adapter
+                }
                 else
                 {
                     Interlocked.Increment(ref cDownLocal);
@@ -525,6 +576,7 @@ namespace ModemHotspot
                 if (due - now > MaxDelay || lane.Queued + len > MaxQueueBytes)
                 {
                     if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++;
+                    cDrop++;
                     return 2;
                 }
                 lane.NextFree = due + len * 8.0 / lane.Bps;
@@ -536,6 +588,7 @@ namespace ModemHotspot
                 x.Addr = new byte[WinDivert.AddrSize]; Buffer.BlockCopy(addrs, addrOff, x.Addr, 0, WinDivert.AddrSize);
                 x.Seq = seq++;
                 lane.Queued += len;
+                cHeld++;
                 Push(x);
                 return 1;
             }

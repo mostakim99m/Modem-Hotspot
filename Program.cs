@@ -12,8 +12,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Modem Hotspot")]
 [assembly: AssemblyCompany("Mostakim Alam")]
 [assembly: AssemblyCopyright("Developed by Mostakim Alam")]
-[assembly: AssemblyVersion("3.2.0.0")]
-[assembly: AssemblyFileVersion("3.2.0.0")]
+[assembly: AssemblyVersion("3.3.0.0")]
+[assembly: AssemblyFileVersion("3.3.0.0")]
 
 namespace ModemHotspot
 {
