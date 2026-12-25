@@ -80,7 +80,7 @@ namespace ModemHotspot
     static class Pal
     {
         public static bool Dark;
-        public static Color Bg, Card, Input, Border, Text, Sub, Accent, Head, HeadText, HeadSub, Ok, Err, Hover, Chip, ChipText, Select, ListSelect;
+        public static Color Bg, Card, Input, Border, Text, Sub, Accent, Head, HeadText, HeadSub, Ok, Err, Hover, Chip, ChipText, Select, ListSelect, Grid;
 
         static Pal() { Set(false); }
 
@@ -104,6 +104,7 @@ namespace ModemHotspot
                 ChipText = Color.FromArgb(160, 195, 255);
                 Select = Color.FromArgb(52, 60, 80);
                 ListSelect = Color.FromArgb(44, 78, 145);
+                Grid = Color.FromArgb(72, 78, 92);
             }
             else
             {
@@ -122,6 +123,7 @@ namespace ModemHotspot
                 ChipText = Color.FromArgb(29, 78, 186);
                 Select = Color.FromArgb(214, 226, 248);
                 ListSelect = Color.FromArgb(184, 208, 250);
+                Grid = Color.FromArgb(212, 217, 226);
             }
             HeadText = Color.White;
             HeadSub = Color.FromArgb(220, 232, 255);
