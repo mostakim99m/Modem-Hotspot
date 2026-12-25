@@ -153,7 +153,7 @@ namespace ModemHotspot
             }
         }
 
-        static void SetHeaderChecksum(byte[] b, int o, int ihl)
+        internal static void SetHeaderChecksum(byte[] b, int o, int ihl)
         {
             b[o + 10] = 0; b[o + 11] = 0;
             uint sum = 0;
@@ -255,7 +255,7 @@ namespace ModemHotspot
         {
             Stop();
             lock (flowLk) flows.Clear();
-            cUp = cDownLocal = cWan = cWanMapped = cFwd = cHeld = cDrop = cWanUp = cWanUpMapped = cV6 = cV6Bytes = 0;
+            cUp = cDownLocal = cWan = cWanMapped = cFwd = cHeld = cDrop = cWanUp = cWanUpMapped = cV6 = cV6Bytes = cTtl = 0;
             List<int> paths = new List<int>();
             netFirst = ToUint(first); netLast = ToUint(last); hostIp = ToUint(host);
             string range = "{0} >= " + first + " and {0} <= " + last + " and {0} != " + host;
@@ -276,9 +276,11 @@ namespace ModemHotspot
                 handles.Add(h); paths.Add(0);
                 if (wanIdx > 0 && !string.IsNullOrEmpty(wanIp))
                 {
-                    // downloads for the devices (after the TTL repair, which has a higher priority)
+                    // downloads for the devices. This handle comes FIRST (above the TTL repair) and repairs the TTL
+                    // itself: the owner's logs showed that holding or dropping a packet the TTL repair had already
+                    // reinjected did not stop it from reaching the phone (73662 dropped, phone at full speed).
                     IntPtr w = WinDivert.WinDivertOpen("inbound and ip and ifIdx == " + wanIdx + " and ip.DstAddr == " + wanIp + " and (tcp or udp)",
-                        WinDivert.LayerNetwork, -10, 0);
+                        WinDivert.LayerNetwork, 2000, 0);
                     if (w != WinDivert.Invalid)
                     {
                         WinDivert.WinDivertSetParam(w, WinDivert.ParamQueueLength, 16384);
@@ -411,7 +413,7 @@ namespace ModemHotspot
             return "device packets " + Interlocked.Read(ref cUp) + ", replies at the internet adapter " + Interlocked.Read(ref cWan) +
                 " (" + Interlocked.Read(ref cWanMapped) + " matched to a device), replies after sharing " + Interlocked.Read(ref cDownLocal) +
                 ", forwarded " + Interlocked.Read(ref cFwd) + ", connections known " + n + (wanPath ? "" : " (no internet-adapter path)") +
-                "; IPv6 stopped " + Interlocked.Read(ref cV6) + " (" + Interlocked.Read(ref cV6Bytes) / 1024 + " KB)" +
+                "; TTL fixed here " + Interlocked.Read(ref cTtl) + "; IPv6 stopped " + Interlocked.Read(ref cV6) + " (" + Interlocked.Read(ref cV6Bytes) / 1024 + " KB)" +
                 "; slowed " + Interlocked.Read(ref cHeld) + ", dropped " + Interlocked.Read(ref cDrop) + "; " + Limits();
         }
 
@@ -504,7 +506,7 @@ namespace ModemHotspot
             }
         }
 
-        long cV6, cV6Bytes;
+        long cV6, cV6Bytes, cTtl;
         int V6(int len) { Interlocked.Increment(ref cV6); Interlocked.Add(ref cV6Bytes, len); return 2; }
 
         // Forwarded device packets (sniffed copies): only learnt from.
@@ -531,6 +533,12 @@ namespace ModemHotspot
             if (path == 1)
             {
                 Interlocked.Increment(ref cWan);
+                if (buf[off + 8] <= 1)
+                {
+                    buf[off + 8] = (byte)TtlRepair.NewTtl;
+                    TtlRepair.SetHeaderChecksum(buf, off, (buf[off] & 15) * 4);
+                    Interlocked.Increment(ref cTtl);
+                }
                 ip = DeviceOf(buf, off, len);
                 if (ip == 0) return 0;                       // this PC's own traffic
                 Interlocked.Increment(ref cWanMapped);
