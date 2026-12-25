@@ -206,8 +206,13 @@ namespace ModemHotspot
             public long Seq;
         }
 
-        const double Burst = 0.06;          // seconds of traffic that may pass at once
-        const double MaxDelay = 0.5;        // longer waits are dropped (TCP then slows down)
+        const double Burst = 0.06;          // seconds of traffic that may pass at once (at least 2 packets, see below)
+        const double MaxDelay = 0.5;        // longer waits are dropped (TCP then slows down); more at low limits
+
+        // At low limits a few packets already fill half a second, and dropping so early made TCP back off far
+        // below the limit (owner: 256 kbps gave 80-90 kbps). Low limits keep about 48 KB waiting (up to 2 s).
+        static double BurstOf(long bps) { return Math.Max(Burst, 3000 * 8.0 / bps); }
+        static double DelayOf(long bps) { return Math.Max(MaxDelay, Math.Min(2.0, 48 * 1024 * 8.0 / bps)); }
         const int MaxQueueBytes = 512 * 1024;
 
         readonly object lk = new object();
@@ -381,8 +386,9 @@ namespace ModemHotspot
             {
                 Device d;
                 if (!devices.TryGetValue(dst, out d)) return 2;
+                if (fwdMode) return 2;   // counted by the forward-layer limiter itself
                 d.Delivered += len;
-                if (fwdMode || wantFwd) return 2;
+                if (wantFwd) return 2;
                 double now = Now;
                 if (d.WinStart <= 0) { d.WinStart = now; d.WinBytes = 0; }
                 d.WinBytes += len;
@@ -695,9 +701,10 @@ namespace ModemHotspot
                 // the packet itself (download on path 1, either direction on path 0)
                 if (lane.Bps > 0 && (up || payload > 0 || (path != 1 && path != 6)))
                 {
-                    if (lane.NextFree < now - Burst) lane.NextFree = now - Burst;
+                    double burst = BurstOf(lane.Bps);
+                    if (lane.NextFree < now - burst) lane.NextFree = now - burst;
                     double dd = Math.Max(now, lane.NextFree);
-                    if (dd - now > MaxDelay || lane.Queued + len > MaxQueueBytes)
+                    if (dd - now > DelayOf(lane.Bps) || lane.Queued + len > MaxQueueBytes)
                     {
                         if (up) d.Stats.DroppedUp++; else d.Stats.DroppedDown++;
                         cDrop++;
@@ -707,6 +714,7 @@ namespace ModemHotspot
                     if (dd > due) { due = dd; heldLane = lane; }
                 }
                 if (up) d.Stats.BytesUp += len; else d.Stats.BytesDown += len;
+                if (path == 6) d.Delivered += len;   // the copies seen after reinjection here are not counted
                 if (heldLane == null || due <= now) return 0;
                 Held x = new Held();
                 x.Due = due; x.Len = len; x.QLen = heldLen; x.Handle = h; x.Lane = heldLane;

@@ -347,7 +347,7 @@ try {
     }
     if($tick % 2 -eq 0){
       $now=@{}
-      foreach($n in @(Get-NetNeighbor -InterfaceAlias $priv -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Unreachable' -and $_.State -ne 'Permanent' -and $_.IPAddress -notlike '*.255' })){ $now[$n.IPAddress]=$n.LinkLayerAddress }
+      foreach($n in @(Get-NetNeighbor -InterfaceAlias $priv -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Unreachable' -and $_.State -ne 'Permanent' -and $_.IPAddress -notlike '*.255' -and $_.LinkLayerAddress -ne '00-00-00-00-00-00' })){ $now[$n.IPAddress]=$n.LinkLayerAddress }
       foreach($k in $now.Keys){ if(-not $clients.ContainsKey($k)){ Write-Output ('LOG ' + $t + ' device: ' + $k + ' (' + $now[$k] + ')') } }
       $clients=$now
     }
@@ -769,6 +769,10 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                     if (index != ifIndex || len != 6 || (type != 3 && type != 4)) continue;
                     IPAddress ip = new IPAddress(ipb);
                     if (ip.Equals(own) || ipb[0] >= 224 || ipb[3] == 255) continue;
+
+                    bool zero = true;
+                    for (int k = 0; k < 6; k++) if (mac[k] != 0) { zero = false; break; }
+                    if (zero) continue;   // entry without a MAC yet (or a device that cannot be reached)
 
                     ClientInfo c = new ClientInfo();
                     c.Ip = ip.ToString();
