@@ -281,8 +281,15 @@ try {
     return $true
   }
   $ip=$null
-  for($i=0;$i -lt 10 -and -not $ip;$i++){
+  $pre3 = ($scope -split '\.')[0..2] -join '.'
+  function InScope(){ Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like ($pre3 + '.*') } | Select-Object -First 1 }
+  for($i=0;$i -lt ($(if($mobile){40}else{10})) -and -not $ip;$i++){
     $ip = HotspotIp $priv
+    if(-not $ip -and $mobile){
+      # Windows' Mobile Hotspot may put the address on another adapter than the one that came up
+      $o = InScope
+      if($o){ Write-Output ('LOG hotspot adapter (has the address): ' + $o.InterfaceAlias); $priv = $o.InterfaceAlias; $ip = $o.IPAddress }
+    }
     if(-not $ip){ Start-Sleep -Milliseconds 500 }
   }
   if(-not $ip -and -not $mobile){
@@ -326,6 +333,11 @@ try {
       continue
     }
     if(-not $mobile -and (EnsureIp $priv)){ Write-Output ('LOG ' + $t + ' hotspot address was lost, put back ' + $scope) }
+    if(-not $ip){
+      $ip = HotspotIp $priv
+      if(-not $ip){ $o = InScope; if($o){ $priv = $o.InterfaceAlias; $ip = $o.IPAddress; Write-Output ('LOG hotspot adapter (has the address): ' + $priv) } }
+      if($ip){ Write-Output ('LOG hotspot address: ' + $ip + ' (came later)') }
+    }
     if($tick % 2 -eq 0){
       $now=@{}
       foreach($n in @(Get-NetNeighbor -InterfaceAlias $priv -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Unreachable' -and $_.State -ne 'Permanent' -and $_.IPAddress -notlike '*.255' })){ $now[$n.IPAddress]=$n.LinkLayerAddress }
@@ -345,22 +357,33 @@ try {
         const string ResetScript = @"
 param([string]$Mode)
 $ErrorActionPreference='SilentlyContinue'
+# Windows Mobile Hotspot first (it rides on sharing): the service is killed on stop, so its own clean-up never runs.
+if($Mode -eq 'mobile'){
+  try {
+    $null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+    $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    $rt = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]
+    $profs = @([Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()) + @([Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles())
+    $done = $false
+    foreach($cp in $profs){
+      if($cp -eq $null){ continue }
+      try {
+        $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($cp)
+        $st = [string]$tm.TetheringOperationalState
+        if($st -eq 'On' -or $st -eq 'InTransition'){
+          $t = $asTask.MakeGenericMethod($rt).Invoke($null, @($tm.StopTetheringAsync())); $t.Wait(15000) | Out-Null
+          Write-Output ('LOG mobile hotspot off (' + $cp.ProfileName + '): ' + $t.Result.Status + ' ' + $t.Result.AdditionalErrorMessage)
+          $done = $true
+        }
+      } catch {}
+    }
+    if(-not $done){ Write-Output 'LOG mobile hotspot off: no running Mobile Hotspot found' }
+  } catch { Write-Output ('LOG mobile hotspot off failed: ' + $_.Exception.Message) }
+}
 regsvr32 /s hnetcfg.dll
 $m = New-Object -ComObject HNetCfg.HNetShare
 foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConnection.Invoke($c); if($g.SharingEnabled){$g.DisableSharing()} }
-# Windows Mobile Hotspot: the service is killed on stop, so its own clean-up never runs; turn it off here.
-if($Mode -eq 'mobile'){ try {
-  $null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
-  $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
-  $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-  $rt = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]
-  foreach($cp in [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()){
-    try {
-      $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($cp)
-      if([string]$tm.TetheringOperationalState -ne 'Off'){ $t = $asTask.MakeGenericMethod($rt).Invoke($null, @($tm.StopTetheringAsync())); $t.Wait(10000) | Out-Null }
-    } catch {}
-  }
-} catch {} }
 ";
 
         // ---------- powershell helpers ----------
@@ -414,13 +437,16 @@ if($Mode -eq 'mobile'){ try {
         // The hotspot adapter and address as the service reported them ("hotspot adapter (came up): NAME | ...",
         // "hotspot address: IP ..."). Looking adapters up by description alone picked the wrong Wi-Fi Direct
         // adapter on the owner's PC (no address -> no limiter, no device list).
-        volatile string hotspotName, hotspotIpText;
+        volatile string hotspotName, hotspotIpText, hotspotScope;
         bool startedMobile;
 
         void NoteHotspot(string line)
         {
-            const string a = "hotspot adapter (came up): ", b = "hotspot address: ", c = "hotspot moved: ";
+            const string a = "hotspot adapter (came up): ", b = "hotspot address: ", c = "hotspot moved: ", d = "hotspot adapter (has the address): ";
+            int sc = line.IndexOf("(ICS scope ");
+            if (sc >= 0) hotspotScope = line.Substring(sc + 11).TrimEnd(')', ' ');
             if (line.StartsWith(a)) hotspotName = line.Substring(a.Length).Split('|')[0].Trim();
+            else if (line.StartsWith(d)) hotspotName = line.Substring(d.Length).Trim();
             else if (line.StartsWith(b)) { string ip = line.Substring(b.Length).Split(' ')[0].Trim(); IPAddress t; if (IPAddress.TryParse(ip, out t)) hotspotIpText = ip; }
             else if (line.IndexOf(c) >= 0) { int i = line.IndexOf(" -> "); if (i > 0) hotspotName = line.Substring(i + 4).Split(';')[0].Trim(); }
         }
@@ -449,7 +475,25 @@ if($Mode -eq 'mobile'){ try {
             IPAddress a = n == null ? null : GetIPv4(n);
             if (a != null) return a;
             IPAddress t;
-            return hotspotIpText != null && IPAddress.TryParse(hotspotIpText, out t) ? t : null;
+            if (hotspotIpText != null && IPAddress.TryParse(hotspotIpText, out t)) return t;
+            // any adapter with an address in the sharing subnet (192.168.137.x)
+            string sc = hotspotScope;
+            if (!string.IsNullOrEmpty(sc) && sc.LastIndexOf('.') > 0)
+            {
+                string pre = sc.Substring(0, sc.LastIndexOf('.') + 1);
+                try
+                {
+                    foreach (NetworkInterface x in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (x.OperationalStatus != OperationalStatus.Up) continue;
+                        foreach (UnicastIPAddressInformation u in x.GetIPProperties().UnicastAddresses)
+                            if (u.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && u.Address.ToString().StartsWith(pre))
+                            { hotspotName = x.Name; return u.Address; }
+                    }
+                }
+                catch { }
+            }
+            return null;
         }
 
         public static NetworkInterface FindHotspotAdapter()
@@ -495,7 +539,7 @@ if($Mode -eq 'mobile'){ try {
 
         public string Start(string ssid, string pass, string modem, bool mobile, Action pump)
         {
-            hotspotName = null; hotspotIpText = null; startedMobile = mobile;
+            hotspotName = null; hotspotIpText = null; hotspotScope = null; startedMobile = mobile; ttlNoted = false;
             lock (lk)
             {
                 svcMsg = null;
@@ -572,6 +616,14 @@ if($Mode -eq 'mobile'){ try {
         public readonly TtlRepair TtlFix = new TtlRepair();
         string shareFrom;   // the internet adapter of the running hotspot
 
+        bool ttlNoted;
+
+        // Called every few seconds: starts what could not start yet (the hotspot address can come late).
+        public void Retry()
+        {
+            if (Running && !TtlFix.Running && shareFrom != null) StartTtlRepair(shareFrom);
+        }
+
         void StartTtlRepair(string modem)
         {
             try
@@ -581,7 +633,7 @@ if($Mode -eq 'mobile'){ try {
                     if (n.Name == modem) { wan = n; break; }
                 IPAddress wanIp = wan == null ? null : GetIPv4(wan);
                 IPAddress lanIp = HotspotIp();
-                if (wanIp == null || lanIp == null) { Log("TTL repair: not started (addresses not found)"); return; }
+                if (wanIp == null || lanIp == null) { if (!ttlNoted) Log("TTL repair: waiting for the addresses"); ttlNoted = true; return; }
                 int idx = wan.GetIPProperties().GetIPv4Properties().Index;
                 byte[] b = lanIp.GetAddressBytes();
                 string pre = b[0] + "." + b[1] + "." + b[2] + ".";
@@ -600,7 +652,13 @@ if($Mode -eq 'mobile'){ try {
 
         void ResetSharing()
         {
-            RunPs("mh_reset.ps1", ResetScript, startedMobile ? "-Mode mobile" : "");
+            string o = RunPs("mh_reset.ps1", ResetScript, startedMobile ? "-Mode mobile" : "");
+            foreach (string l in (o ?? "").Split('\n'))
+            {
+                string t = l.Trim();
+                if (t.StartsWith("LOG ")) Log(t.Substring(4));
+                else if (t.StartsWith("ERR ")) Log("reset: " + t.Substring(4));
+            }
         }
 
         public void Stop()

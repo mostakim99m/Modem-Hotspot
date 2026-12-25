@@ -626,6 +626,7 @@ namespace ModemHotspot
         void ScanTick()
         {
             if (!engine.Running || scanBusy) return;
+            engine.Retry();
             scanBusy = true;
             ThreadPool.QueueUserWorkItem(delegate
             {
