@@ -720,7 +720,6 @@ namespace ModemHotspot
             if (busy || demo) return;
             busy = true;
             header.SetBusy(true);
-            UseWaitCursor = true;
             miToggle.Enabled = false;
             RefreshState();
             try
@@ -731,7 +730,6 @@ namespace ModemHotspot
             {
                 busy = false;
                 header.SetBusy(false);
-                UseWaitCursor = false;
                 miToggle.Enabled = true;
                 RefreshState();
             }
