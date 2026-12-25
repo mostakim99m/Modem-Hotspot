@@ -788,6 +788,7 @@ namespace ModemHotspot
         {
             if (busy || demo) return;
             busy = true;
+            header.Reverse = engine.Running;   // turning off spins the other way
             header.SetBusy(true);
             miToggle.Enabled = false;
             RefreshState();

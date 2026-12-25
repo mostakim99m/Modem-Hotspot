@@ -38,7 +38,11 @@ namespace ModemHotspot
             lv.DrawColumnHeader += delegate(object o, DrawListViewColumnHeaderEventArgs e)
             {
                 using (SolidBrush b = new SolidBrush(Pal.Card)) e.Graphics.FillRectangle(b, e.Bounds);
-                using (Pen p = new Pen(Pal.Border)) e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                using (Pen p = new Pen(Pal.Border))
+                {
+                    e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                    if (e.ColumnIndex < lv.Columns.Count - 1) e.Graphics.DrawLine(p, e.Bounds.Right - 1, e.Bounds.Top + Ui.S(4), e.Bounds.Right - 1, e.Bounds.Bottom - Ui.S(4));
+                }
                 TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
                     (e.Header.TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left);
                 Rectangle r = new Rectangle(e.Bounds.X + Ui.S(6), e.Bounds.Y, e.Bounds.Width - Ui.S(12), e.Bounds.Height);
@@ -76,6 +80,9 @@ namespace ModemHotspot
                 Rectangle r = new Rectangle(b.X + Ui.S(6), b.Y, b.Width - Ui.S(12), b.Height);
                 Color c = e.Item.Selected ? Pal.Text : e.Item.ForeColor;
                 TextRenderer.DrawText(e.Graphics, e.SubItem.Text, lv.Font, r, c, f);
+                // the same column lines as the header
+                if (e.ColumnIndex < lv.Columns.Count - 1)
+                    using (Pen p = new Pen(Color.FromArgb(Pal.Dark ? 120 : 160, Pal.Border))) e.Graphics.DrawLine(p, b.Right - 1, b.Top, b.Right - 1, b.Bottom);
             };
             // dark scroll bars and the header area right of the last column
             lv.HandleCreated += delegate
@@ -89,8 +96,21 @@ namespace ModemHotspot
                 }
                 catch { }
             };
+            // the last column reaches the right edge: no empty column after it
+            lv.Resize += delegate { FitLast(lv); };
+            lv.HandleCreated += delegate { FitLast(lv); };
             parent.Controls.Add(lv);
             return lv;
+        }
+
+        public static void FitLast(ListView lv)
+        {
+            if (lv.Columns.Count == 0 || !lv.IsHandleCreated) return;
+            int used = 0;
+            for (int i = 0; i < lv.Columns.Count - 1; i++) used += lv.Columns[i].Width;
+            int w = lv.ClientSize.Width - used;
+            ColumnHeader last = lv.Columns[lv.Columns.Count - 1];
+            if (w > Ui.S(40) && last.Width != w) last.Width = w;
         }
 
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
@@ -185,6 +205,7 @@ namespace ModemHotspot
                 down += kv.Value[0]; up += kv.Value[1];
             }
             lv.EndUpdate();
+            Names.FitLast(lv);   // a scroll bar may have come or gone
             lblTotal.Text = rows.Count == 0
                 ? (cfg.CountUsage ? "No data for this period." : "Data counting is off (Settings > Statistics and logs).")
                 : "All devices:  download " + Ui.Bytes(down) + ",  upload " + Ui.Bytes(up) + ",  total " + Ui.Bytes(down + up);
@@ -227,7 +248,7 @@ namespace ModemHotspot
             Controls.Add(chkBlocked);
 
             lv = Names.List(this, new Rectangle(x, Ui.S(54), w - 2 * x, Ui.S(380)),
-                "Time", 142, "Device", 160, "Site", 280, "", 58);
+                "Time", 142, "Device", 160, "Site", 330);
 
             lblCount = new Label(); lblCount.AutoSize = true; lblCount.Tag = "sub"; lblCount.Location = new Point(x, Ui.S(442));
             Controls.Add(lblCount);
@@ -288,13 +309,13 @@ namespace ModemHotspot
                 if (f.Length > 0 && p[3].IndexOf(f, StringComparison.OrdinalIgnoreCase) < 0 && dev.IndexOf(f, StringComparison.OrdinalIgnoreCase) < 0) continue;
                 ListViewItem it = new ListViewItem(p[0]);
                 it.SubItems.Add(dev);
-                it.SubItems.Add(p[3]);
-                it.SubItems.Add(blocked ? "blocked" : "");
+                it.SubItems.Add(blocked ? p[3] + "   (blocked)" : p[3]);
                 if (blocked) it.ForeColor = Pal.Sub;
                 lv.Items.Add(it);
                 if (++shown >= 2000) break;
             }
             lv.EndUpdate();
+            Names.FitLast(lv);   // a scroll bar may have come or gone
             lblCount.Text = rows.Count == 0
                 ? (cfg.LogSites ? "Nothing yet. Sites appear when devices browse." : "The list is off (Settings > Statistics and logs).")
                 : shown + " shown (newest first)";

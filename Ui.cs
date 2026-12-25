@@ -364,6 +364,7 @@ namespace ModemHotspot
     {
         public string Status = "Hotspot is off", Sub = "";
         public bool Busy;
+        public bool Reverse;                 // spin backwards (turning off)
         bool on;
         float pulse;                         // 0..1, the waves around the power button while on
         readonly Timer waves = new Timer();
@@ -396,7 +397,7 @@ namespace ModemHotspot
         public Header()
         {
             anim.Interval = 40;
-            anim.Tick += delegate { spin = (spin + 12) % 360; Invalidate(rPower); };
+            anim.Tick += delegate { spin = (spin + (Reverse ? 348 : 12)) % 360; Invalidate(rPower); };
             waves.Interval = 40;
             waves.Tick += delegate
             {
