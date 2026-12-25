@@ -784,6 +784,24 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
             return list;
         }
 
+        [DllImport("iphlpapi.dll")]
+        static extern int ResolveIpNetEntry2(byte[] row, IntPtr source);
+
+        // Sends a fresh ARP request (not the cached entry) and tells whether the device answered.
+        static bool ArpAnswers(string ip, int ifIndex)
+        {
+            try
+            {
+                byte[] row = new byte[88];                       // MIB_IPNET_ROW2
+                row[0] = 2;                                      // AF_INET
+                byte[] a = IPAddress.Parse(ip).GetAddressBytes();
+                Buffer.BlockCopy(a, 0, row, 4, 4);               // sin_addr
+                BitConverter.GetBytes(ifIndex).CopyTo(row, 28);  // InterfaceIndex
+                return ResolveIpNetEntry2(row, IntPtr.Zero) == 0;
+            }
+            catch { return false; }
+        }
+
         public List<ClientInfo> ScanClients()
         {
             List<ClientInfo> rows = new List<ClientInfo>();
@@ -807,9 +825,11 @@ foreach($c in $m.EnumEveryConnection){ $g=$m.INetSharingConfigurationForINetConn
                     {
                         using (Ping p = new Ping())
                         {
-                            PingReply r = p.Send(c.Ip, 400);
+                            PingReply r = p.Send(c.Ip, 800);
                             c.Online = r.Status == IPStatus.Success;
                         }
+                        // an idle phone often ignores pings but still answers ARP while it is connected
+                        if (!c.Online) c.Online = ArpAnswers(c.Ip, idx);
                     }
                     catch { }
                 }));
