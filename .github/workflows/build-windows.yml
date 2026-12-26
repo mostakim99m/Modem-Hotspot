@@ -181,50 +181,13 @@ jobs:
           if ($p.ExitCode -ne 0) { Write-Error "installer exit code $($p.ExitCode)"; exit 1 }
           $dir = "${env:ProgramFiles}\Modem Hotspot"
           foreach ($f in "ModemHotspot.exe", "WinDivert.dll", "WinDivert64.sys") { if (-not (Test-Path "$dir\$f")) { Write-Error "missing $f"; exit 1 } }
-          "Theme=1" | Set-Content "$env:APPDATA\ModemHotspot.ini"
           $app = Start-Process "$dir\ModemHotspot.exe" -ArgumentList "--demo" -PassThru
           Start-Sleep 8
           if ($app.HasExited) { Write-Error "app exited with $($app.ExitCode)"; exit 1 }
-          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-          $bmp.Save("dist\screen.png")
-          # the settings window too (checked by a person or an assistant from the ci-shots branch)
-          Stop-Process -Id $app.Id -Force; Start-Sleep 2
-          "Theme=2" | Set-Content "$env:APPDATA\ModemHotspot.ini"   # settings, stats and sites in the dark theme
-          $app = Start-Process "$dir\ModemHotspot.exe" -ArgumentList "--demo","--settings" -PassThru
-          Start-Sleep 8
-          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-          $bmp.Save("dist\settings.png")
-          foreach ($r in "stats", "sites") {
-            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
-            $app = Start-Process "$dir\ModemHotspot.exe" -ArgumentList "--demo","--$r" -PassThru
-            Start-Sleep 8
-            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $bmp.Save("dist\$r.png")
-          }
           Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
           Start-Process "${dir}\Uninstall Modem Hotspot.exe" -ArgumentList "/S" -Wait
           Start-Sleep 8
           if (Get-Process ModemHotspot -ErrorAction SilentlyContinue) { Write-Error "app still running after uninstall"; exit 1 }
-
-      - name: Keep the screenshots on branch ci-shots
-        if: always()
-        shell: bash
-        run: |
-          mkdir -p /tmp/shots && cp dist/*.png /tmp/shots/ 2>/dev/null || exit 0
-          git config user.name "github-actions[bot]"; git config user.email "41898099+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan ci-shots && git rm -rqf --cached . && cp /tmp/shots/*.png . && git add -f *.png && git commit -qm "CI screenshots" && git push -qf origin ci-shots || true
-
-      - name: Upload the screenshot
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: screenshot
-          path: dist/screen.png
-          if-no-files-found: ignore
-          retention-days: 3
 
       - name: Upload the files
         uses: actions/upload-artifact@v4

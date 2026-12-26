@@ -54,8 +54,6 @@ namespace ModemHotspot
         int saveTick;
 
         const int RowH = 46;
-        public bool DemoSettings;   // README picture of the settings window
-        public int DemoReport;      // CI picture: 1 = usage statistics, 2 = sites visited
 
         public MainForm(bool autostart, bool demo)
         {
@@ -118,7 +116,7 @@ namespace ModemHotspot
 
             Shown += delegate
             {
-                if (demo) { Demo(); if (DemoSettings) BeginInvoke(new Action(OpenSettings)); if (DemoReport > 0) BeginInvoke(new Action(DemoReportWindow)); }
+                if (demo) Demo();
                 else AutoStartOnce();
             };
         }
@@ -944,34 +942,6 @@ namespace ModemHotspot
             demoCfg.Devices.Clear();
             demoCfg.Rule("aa:bb:cc:00:00:02").DownKbps = 0;
             RefreshState();
-        }
-
-        // Sample data for the CI pictures of the statistics and sites windows.
-        void DemoReportWindow()
-        {
-            string[] macs = { "aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02", "aa:bb:cc:00:00:03" };
-            string[] names = { "Galaxy-A52", "Rahim-PC", "iPhone" };
-            for (int i = 0; i < macs.Length; i++) knownNames[macs[i]] = names[i];
-            if (DemoReport == 1)
-            {
-                usage.Add(macs[0], 1820000000, 96000000); usage.Add(macs[1], 950000000, 120000000); usage.Add(macs[2], 312000000, 40000000);
-                using (StatsForm f = new StatsForm(usage, cfg, knownNames)) f.ShowDialog(this);
-            }
-            else
-            {
-                cfg.LogSites = true;
-                Dictionary<string, string> map = new Dictionary<string, string>();
-                map["192.168.137.24"] = macs[0]; map["192.168.137.51"] = macs[1]; map["192.168.137.88"] = macs[2];
-                ipToMac = map;
-                string[][] visits = {
-                    new string[] { "192.168.137.24", "www.youtube.com", "" }, new string[] { "192.168.137.51", "github.com", "" },
-                    new string[] { "192.168.137.88", "www.facebook.com", "b" }, new string[] { "192.168.137.24", "googleads.g.doubleclick.net", "b" },
-                    new string[] { "192.168.137.51", "www.prothomalo.com", "" }, new string[] { "192.168.137.88", "web.whatsapp.com", "" },
-                };
-                foreach (string[] v in visits) sites.Add(v[0], v[1], v[2] == "b");
-                sites.Flush();
-                using (SitesForm f = new SitesForm(cfg, knownNames)) f.ShowDialog(this);
-            }
         }
 
         // ---------- closing ----------
