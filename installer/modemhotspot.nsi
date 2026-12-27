@@ -34,6 +34,9 @@ VIAddVersionKey "CompanyName" "Mostakim Alam"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Start Modem Hotspot now"
+!define MUI_FINISHPAGE_SHOWREADME ""
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "Create a desktop shortcut"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION DesktopShortcut
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -86,6 +89,13 @@ Section "Uninstall"
   nsExec::Exec 'sc stop WinDivert'
   nsExec::Exec 'sc delete WinDivert'
   Delete "$SMPROGRAMS\${APP}.lnk"
+  Delete "$DESKTOP\${APP}.lnk"
   RMDir /r "$INSTDIR"
   DeleteRegKey HKLM "${UNKEY}"
 SectionEnd
+
+; ticked on the last page
+Function DesktopShortcut
+  SetShellVarContext all
+  CreateShortCut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+FunctionEnd
