@@ -158,6 +158,12 @@ namespace ModemHotspot
             try { int v = on ? 1 : 0; DwmSetWindowAttribute(handle, 13, ref v, 4); } catch { }   // DWMWA_CLOAK
         }
 
+        // Windows 11: small rounded corners for menus (DWMWCP_ROUNDSMALL; ignored on Windows 10).
+        public static void RoundMenu(IntPtr handle)
+        {
+            try { int v = 3; DwmSetWindowAttribute(handle, 33, ref v, 4); } catch { }
+        }
+
         // Windows 11: rounded window corners (ignored on Windows 10).
         public static void RoundCorners(IntPtr handle)
         {
@@ -236,10 +242,19 @@ namespace ModemHotspot
 
         public static void ThemeMenu(ToolStrip m)
         {
+            Round(m);
             m.Renderer = new MenuRenderer();
             m.BackColor = Pal.Card;
             m.ForeColor = Pal.Text;
             foreach (ToolStripItem it in m.Items) ThemeItem(it);
+        }
+
+        // Windows 11: small round corners on menus, like the other apps (ignored on Windows 10)
+        static void Round(ToolStrip m)
+        {
+            if (!(m is ToolStripDropDown)) return;
+            if (m.IsHandleCreated) Pal.RoundMenu(m.Handle);
+            else m.HandleCreated += delegate { Pal.RoundMenu(m.Handle); };
         }
 
         static void ThemeItem(ToolStripItem it)
@@ -249,6 +264,7 @@ namespace ModemHotspot
             ToolStripMenuItem mi = it as ToolStripMenuItem;
             if (mi != null && mi.HasDropDownItems)
             {
+                Round(mi.DropDown);
                 mi.DropDown.Renderer = new MenuRenderer();
                 mi.DropDown.BackColor = Pal.Card;
                 foreach (ToolStripItem c in mi.DropDownItems) ThemeItem(c);
